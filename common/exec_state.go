@@ -123,6 +123,14 @@ type ExecState struct {
 	CacheRetries  atomic.Int32
 	CacheHedges   atomic.Int32
 
+	// ConsensusDisputeSettled: the round had no winner and disputeFallbackTag
+	// chose the client's answer, so that answer proves no upstream wrong.
+	ConsensusDisputeSettled atomic.Bool
+
+	// ConsensusWithoutReference: no trusted upstream answered, so the client
+	// got another participant's unchecked answer (disputeFallbackTag).
+	ConsensusWithoutReference atomic.Bool
+
 	// ConsensusSlots counts how many consensus participants ran.
 	ConsensusSlots atomic.Int32
 	// ConsensusDisputes counts dispute events.
@@ -361,6 +369,9 @@ type ExecStateSnapshot struct {
 	ConsensusPolicy          string
 
 	StartedAt time.Time
+
+	// Set with consensus.disputeFallbackTag; see ExecState.
+	ConsensusWithoutReference bool
 }
 
 // Snapshot returns a plain-int view of the current counters. Each Load
@@ -405,6 +416,8 @@ func (s *ExecState) Snapshot() ExecStateSnapshot {
 		ConsensusLowParticipants: int(s.ConsensusLowParticipants.Load()),
 		ConsensusPolicy:          s.ConsensusPolicy(),
 		StartedAt:                s.StartedAt,
+
+		ConsensusWithoutReference: s.ConsensusWithoutReference.Load(),
 	}
 }
 

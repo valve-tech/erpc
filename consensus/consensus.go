@@ -307,6 +307,7 @@ func buildPolicy(cfg *common.ConsensusPolicyConfig, logger *zerolog.Logger, poli
 	if cfg.PreferLargerResponses != nil {
 		b = b.WithPreferLargerResponses(*cfg.PreferLargerResponses)
 	}
+	b = b.WithDisputeFallbackTag(cfg.DisputeFallbackTag)
 	if cfg.PreferHighestValueFor != nil {
 		b = b.WithPreferHighestValueFor(cfg.PreferHighestValueFor)
 	}

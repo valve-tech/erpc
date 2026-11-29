@@ -154,6 +154,7 @@ func (e *executor) Run(
 	// upstream (req.UpstreamIdx is still 0), so the reorder takes effect.
 	// Best-effort: shortfalls fall through to lowParticipantsBehavior /
 	// agreementThreshold like organic low participation.
+	ctx = withRoutedOrder(ctx, originalReq.Upstreams())
 	if len(e.config.requiredParticipants) > 0 {
 		if reordered := reorderForParticipantQuota(originalReq.Upstreams(), e.config.requiredParticipants); len(reordered) > 0 {
 			originalReq.SetUpstreams(reordered)
@@ -595,7 +596,10 @@ func (e *executor) runAnalyzer(
 		analysis = newConsensusAnalysis(e.logger, ctx, e.config, responses)
 		analysisResponses = len(responses)
 		winner = e.determineWinner(ctx, lg, analysis)
-		if reason, ok := e.shouldShortCircuit(winner, analysis); ok {
+		// A round with no winner waits for every answer: the trusted one may
+		// still be on its way.
+		wait := e.disputeFallbackTag != "" && isUnresolved(winner)
+		if reason, ok := e.shouldShortCircuit(winner, analysis); ok && !wait {
 			shortCircuited = true
 			shortCircuitReason = reason
 
@@ -644,7 +648,19 @@ func (e *executor) runAnalyzer(
 		}
 		markWinningParticipants(originalReq, winner, analysis)
 	}
-	sendOutcomeOnce(consensusOutcome{winner: winner, analysis: analysis, shortCircuited: shortCircuited})
+	// winner stays the round's verdict for tracking; served is the client's.
+	served := winner
+	if dispute := e.settleDispute(ctx, winner, analysis); dispute != nil {
+		winner.dispute = dispute
+	}
+	if dispute := winner.dispute; dispute != nil && dispute.served != nil {
+		served = dispute.served
+		if st := originalReq.ExecState(); st != nil {
+			st.ConsensusDisputeSettled.Store(true)
+			st.ConsensusWithoutReference.Store(dispute.withoutReference)
+		}
+	}
+	sendOutcomeOnce(consensusOutcome{winner: served, analysis: analysis, shortCircuited: shortCircuited})
 
 	// Emit collection-phase attributes and metrics. These run after the
 	// outcome has been sent, so they don't block the caller.
@@ -705,7 +721,7 @@ func (e *executor) runAnalyzer(
 	e.trackAndPunishMisbehavingUpstreams(lg, originalReq, labels, winner, analysis)
 
 	// Release non-winning response objects. Previously inlined in Apply().
-	e.releaseNonWinningResponses(responses, winner)
+	e.releaseNonWinningResponses(responses, served)
 }
 
 // releaseNonWinningResponses releases the Result pointers on every non-winning
@@ -1772,7 +1788,8 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 	// would pick that same majority as the "consensus" group and punish the
 	// quota-tagged dissenters — inverting the trust boundary minAgreement
 	// enforces. No one is punishable in this state.
-	if winner != nil && winner.Error != nil &&
+	// disputeFallbackTag goes on to export it; marksScores then marks nobody.
+	if e.disputeFallbackTag == "" && winner != nil && winner.Error != nil &&
 		common.HasErrorCode(winner.Error, common.ErrCodeConsensusCompositionDispute) {
 		return
 	}
@@ -1825,7 +1842,8 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 	if collectParticipants {
 		allParticipants = make([]participantInfo, 0, analysis.totalParticipants)
 	}
-	var misbehavingCount int
+	var misbehavingCount, unmarkedCount int
+	marksScores := e.marksScores(winner, consensusGroup, analysis)
 
 	for _, group := range analysis.groups {
 		agreesWithConsensus := group.Hash == consensusGroup.Hash
@@ -1953,6 +1971,10 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 			if !agreesWithConsensus && (group.ResponseType == ResponseTypeEmpty || group.ResponseType == ResponseTypeNonEmpty) {
 				// Only count as misbehavior if consensus is also data (not error)
 				if consensusGroup.ResponseType == ResponseTypeEmpty || consensusGroup.ResponseType == ResponseTypeNonEmpty {
+					if !marksScores {
+						unmarkedCount++
+						continue
+					}
 					misbehavingCount++
 
 					// Record metric
@@ -1991,7 +2013,8 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 	}
 
 	// Export and log participants if misbehavior was found
-	if misbehavingCount > 0 {
+	disagreed := e.disputeFallbackTag != "" && (unmarkedCount > 0 || isDisagreement(winner))
+	if misbehavingCount > 0 || disagreed {
 		// Export full event if configured
 		if e.exporter != nil {
 			if recBytes, err := e.buildMisbehaviorRecord(labels, req, winner, analysis, consensusGroup, allParticipants); err == nil {
@@ -2168,6 +2191,14 @@ func (e *executor) buildMisbehaviorRecord(labels metricsLabels, req *common.Norm
 		Winner:       win,
 		Analysis:     as,
 		Participants: parts,
+
+		ReferenceSuspect: e.referenceSuspect(analysis),
+	}
+	if winner != nil && winner.dispute != nil {
+		dispute := winner.dispute
+		rec.Dispute = string(winner.Error.(common.StandardError).Base().Code)
+		rec.ServedUpstreamID = dispute.upstreamID
+		rec.ServedWithoutReference = dispute.withoutReference
 	}
 
 	return common.SonicCfg.Marshal(rec)

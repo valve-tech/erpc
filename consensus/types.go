@@ -13,4 +13,6 @@ import (
 type slotResult struct {
 	Result *common.NormalizedResponse
 	Error  error
+	// dispute is set on an unresolved round with disputeFallbackTag.
+	dispute *disputeOutcome
 }

@@ -2345,6 +2345,13 @@ type ConsensusPolicyConfig struct {
 	// Default is false (normal behavior - cancel remaining requests on short-circuit).
 	// An explicit false overlays a true base under extends; an omitted field does not.
 	FireAndForget bool `yaml:"fireAndForget,omitempty" json:"fireAndForget"`
+
+	// DisputeFallbackTag names the trusted upstreams by tag (wildcards
+	// allowed). When a round has no winner, the client gets the first answer
+	// in routed order from one of them, else from any participant, instead of
+	// an error. Every disagreement is exported, and only a majority lowers a
+	// score. Empty (the default) keeps disputeBehavior and scoring unchanged.
+	DisputeFallbackTag string `yaml:"disputeFallbackTag,omitempty" json:"disputeFallbackTag,omitempty"`
 	// fireAndForgetSet is true when YAML or JSON contained the key, including
 	// an explicit false. A Go composite literal does not set it.
 	fireAndForgetSet bool `yaml:"-" json:"-"`
@@ -2532,7 +2539,7 @@ func consensusPolicyRejectUnknownFields(value *yaml.Node) error {
 		"misbehaviorsDestination": true, "requiredParticipants": true, "blockEvidenceFields": true,
 		"fireAndForget": true, "maxWaitOnResult": true, "maxWaitOnEmpty": true,
 		"disputeLogLevel": true, "customPolicy": true, "policies": true, "extends": true,
-		"cacheableResponses": true,
+		"cacheableResponses": true, "disputeFallbackTag": true,
 	}
 	for i := 0; i+1 < len(value.Content); i += 2 {
 		key := value.Content[i].Value

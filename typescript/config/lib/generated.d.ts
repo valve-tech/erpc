@@ -1463,6 +1463,11 @@ export interface ConsensusPolicyConfig {
     };
     preferNonEmpty?: boolean;
     preferLargerResponses?: boolean;
+    /**
+     * DisputeFallbackTag names the trusted upstreams whose answer the client
+     * gets when a round has no winner. Unset keeps today's behaviour.
+     */
+    disputeFallbackTag?: string;
     misbehaviorsDestination?: MisbehaviorsDestinationConfig;
     /**
      * PreferHighestValueFor specifies methods that should use highest-value comparison

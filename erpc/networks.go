@@ -3807,6 +3807,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// Derived from ErrorsByUpstream entries with ErrEndpointMissingData code.
 		winner := resp.Upstream()
 		req.ErrorsByUpstream.Range(func(key, value any) bool {
+			// An unresolved round's answer is unchecked: it proves nobody wrong.
+			if req.ExecState().ConsensusDisputeSettled.Load() {
+				return false
+			}
 			// The winner's own earlier empty answer was a retry that later succeeded.
 			if key == winner {
 				return true

@@ -168,6 +168,12 @@ type misbehaviorRecord struct {
 	Winner       winnerSnapshot        `json:"winner"`
 	Analysis     analysisSnapshot      `json:"analysis"`
 	Participants []participantSnapshot `json:"participants"`
+
+	// Set only with disputeFallbackTag.
+	Dispute                string `json:"dispute,omitempty"` // the error code of a round with no winner
+	ServedUpstreamID       string `json:"servedUpstreamId,omitempty"`
+	ServedWithoutReference bool   `json:"served_without_reference,omitempty"`
+	ReferenceSuspect       bool   `json:"reference_suspect,omitempty"`
 }
 
 type policySnapshot struct {

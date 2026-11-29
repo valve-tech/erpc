@@ -52,6 +52,7 @@ type config struct {
 	ignoreFields            map[string][]string
 	preferNonEmpty          bool
 	preferLargerResponses   bool
+	disputeFallbackTag      string
 	preferHighestValueFor   map[string][]string
 	blockEvidenceFields     map[string][]string
 	fireAndForget           bool
@@ -117,6 +118,10 @@ func (b *builder) WithIgnoreFields(m map[string][]string) *builder {
 	return b
 }
 func (b *builder) WithPreferNonEmpty(v bool) *builder { b.cfg.preferNonEmpty = v; return b }
+func (b *builder) WithDisputeFallbackTag(v string) *builder {
+	b.cfg.disputeFallbackTag = v
+	return b
+}
 func (b *builder) WithPreferLargerResponses(v bool) *builder {
 	b.cfg.preferLargerResponses = v
 	return b

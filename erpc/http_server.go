@@ -1438,6 +1438,9 @@ func writeCounterHeaders(st *common.ExecState, w http.ResponseWriter) {
 	if snap.ConsensusSlots > 0 {
 		setInt(w, "X-ERPC-Consensus-Slots", snap.ConsensusSlots)
 	}
+	if snap.ConsensusWithoutReference {
+		w.Header().Set("X-ERPC-Served-Without-Reference", "true")
+	}
 	if snap.ConsensusDisputes > 0 {
 		setInt(w, "X-ERPC-Consensus-Disputes", snap.ConsensusDisputes)
 	}

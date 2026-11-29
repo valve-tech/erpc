@@ -3386,6 +3386,9 @@ func overlayConsensusPolicy(base, child *ConsensusPolicyConfig) {
 		v := *child.PreferNonEmpty
 		base.PreferNonEmpty = &v
 	}
+	if child.DisputeFallbackTag != "" {
+		base.DisputeFallbackTag = child.DisputeFallbackTag
+	}
 	if child.PreferLargerResponses != nil {
 		v := *child.PreferLargerResponses
 		base.PreferLargerResponses = &v
