@@ -81,7 +81,7 @@ func networkPreForward_eth_blockNumber(ctx context.Context, network common.Netwo
 	if err != nil {
 		return true, nil, err
 	}
-	return true, common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrr), nil
+	return true, common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrr).MarkLocal(), nil
 }
 
 // networkPostForward_eth_blockNumber pins every eth_blockNumber response to the
@@ -211,7 +211,8 @@ func networkPostForward_eth_blockNumber(ctx context.Context, network common.Netw
 	}
 	corrected := common.NewNormalizedResponse().
 		WithRequest(nq).
-		WithJsonRpcResponse(jrr)
+		WithJsonRpcResponse(jrr).
+		MarkLocal()
 	if ups != nil {
 		corrected.SetUpstream(ups)
 	}

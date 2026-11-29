@@ -1466,7 +1466,9 @@ func writeResponseMetadataHeaders(ctx context.Context, res interface{}, w http.R
 		} else {
 			w.Header().Set("X-ERPC-Cache", "MISS")
 		}
-		if ups := rm.UpstreamId(); ups != "" {
+		if common.ServedLocally(rm) {
+			w.Header().Set("X-ERPC-Served-Local", "true")
+		} else if ups := rm.UpstreamId(); ups != "" {
 			w.Header().Set("X-ERPC-Upstream", ups)
 		}
 	}
@@ -1742,7 +1744,8 @@ func (s *HttpServer) writeBatchExecHeaders(ctx context.Context, w http.ResponseW
 	var maxDurationMs int64
 	var consensusPolicy string
 	consensusPolicyMixed := false
-	// Per-item answer: an index into servedIds, "c" for a cache hit, "-" for none.
+	// Per-item answer: an index into servedIds, "c" for a cache hit, "l" for
+	// one eRPC made itself, "-" for none.
 	servedIds := make([]string, 0, 4)
 	servedIndex := make(map[string]int, 4)
 	served := make([]string, 0, len(items))
@@ -1755,6 +1758,8 @@ func (s *HttpServer) writeBatchExecHeaders(ctx context.Context, w http.ResponseW
 		if rm := lookupResponseMetadata(item); rm != nil && (!batchItemFailed(item) || isRevertReply(item)) {
 			if rm.FromCache() {
 				entry = "c"
+			} else if common.ServedLocally(rm) {
+				entry = "l"
 			} else if id := rm.UpstreamId(); id != "" {
 				idx, seen := servedIndex[id]
 				if !seen {

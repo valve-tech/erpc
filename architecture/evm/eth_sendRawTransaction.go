@@ -388,7 +388,8 @@ func networkPostForward_eth_sendRawTransaction(
 	span.SetAttributes(attribute.Bool("tx_found", true))
 	span.SetAttributes(attribute.Bool("synthetic_success", true))
 	lg.Info().Str("txHash", txHash).Msg("exhausted error overridden: tx found in network, returning synthetic success")
-	return createSyntheticSuccessResponse(ctx, nq, txHash)
+	resp, err := createSyntheticSuccessResponse(ctx, nq, txHash)
+	return resp.MarkLocal(), err
 }
 
 // createNormalizedNonceTooLowError creates a normalized error for nonce-too-low mismatch cases.

@@ -40,6 +40,8 @@ type NormalizedResponse struct {
 	// hedged corrupt body could otherwise be re-served after the reject).
 	integrityRejected atomic.Bool
 
+	local atomic.Bool // see MarkLocal
+
 	// parseOnce ensures JsonRpcResponse is parsed only once
 	parseOnce sync.Once
 
