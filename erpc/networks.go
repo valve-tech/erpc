@@ -3723,7 +3723,12 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// Don't override consensus results with last valid response from individual upstreams
 		// For example if 1 upstream gives empty response another 3 give "reverted" error,
 		// we should still return reverted error, even though there was an empty response before.
-		if consensusRuns {
+		// An agreed empty answer is still the answer; see AgreedEmptyAnswer.
+		agreedEmpty, isAgreedEmpty := (*common.NormalizedResponse)(nil), false
+		if consensusRuns && n.cfg.Architecture == common.ArchitectureEvm {
+			agreedEmpty, isAgreedEmpty = evm.AgreedEmptyAnswer(req, execErr)
+		}
+		if consensusRuns && !isAgreedEmpty {
 			if mlx != nil {
 				mlx.Close(ctx, nil, translatedErr)
 			}
@@ -3735,6 +3740,9 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		}
 
 		lvr := req.LastValidResponse()
+		if isAgreedEmpty {
+			lvr = agreedEmpty
+		}
 		if lvr != nil && !lvr.IsObjectNull() {
 			// A valid response is a json-rpc response without "error" object.
 			// This mechanism is needed in these two scenarios:
