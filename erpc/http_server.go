@@ -1381,6 +1381,7 @@ func setResponseHeaders(ctx context.Context, res interface{}, w http.ResponseWri
 
 	// 2. Response-derived headers (cache, winner, duration).
 	writeResponseMetadataHeaders(ctx, res, w)
+	writePinStateHeader(res, w)
 
 	// 3. Per-attempt trace headers (skipped in "summary" mode to keep
 	// header bytes minimal for bandwidth-constrained clients).

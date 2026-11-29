@@ -3720,6 +3720,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		if _, ok := translatedErr.(common.StandardError); !ok && errors.Is(translatedErr, common.ErrDynamicTimeoutExceeded) {
 			translatedErr = common.NewErrFailsafeTimeoutExceeded(common.ScopeNetwork, translatedErr, &startTime)
 		}
+		translatedErr = n.pinStateError(ctx, req, method, translatedErr)
 		// Don't override consensus results with last valid response from individual upstreams
 		// For example if 1 upstream gives empty response another 3 give "reverted" error,
 		// we should still return reverted error, even though there was an empty response before.
