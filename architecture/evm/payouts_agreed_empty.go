@@ -1,10 +1,6 @@
 package evm
 
-import (
-	"errors"
-
-	"github.com/erpc/erpc/common"
-)
+import "github.com/erpc/erpc/common"
 
 // AgreedEmptyAnswer rebuilds the empty answer behind err, the error a
 // consensus round agreed on. An upstream's empty answer to a
@@ -26,17 +22,8 @@ func AgreedEmptyAnswer(req *common.NormalizedRequest, err error) (resp *common.N
 			common.ErrCodeConsensusLowParticipants) {
 		return nil, false
 	}
-	var missing *common.ErrEndpointMissingData
-	if !errors.As(err, &missing) || missing.Upstream() == nil {
-		return nil, false
-	}
-	var cause *common.ErrJsonRpcExceptionInternal
-	if !errors.As(missing.Cause, &cause) {
-		return nil, false
-	}
-	// Only markUnexpectedEmpty records the answer it replaced.
-	raw, found := cause.Details["rawResult"].(string)
-	if !found || raw == "" {
+	raw, up, found := common.ReplacedEmptyAnswer(err)
+	if !found {
 		return nil, false
 	}
 	id, merr := common.SonicCfg.Marshal(req.ID())
@@ -48,6 +35,6 @@ func AgreedEmptyAnswer(req *common.NormalizedRequest, err error) (resp *common.N
 		return nil, false
 	}
 	resp = common.NewNormalizedResponse().WithRequest(req).WithJsonRpcResponse(jrr)
-	resp.SetUpstream(missing.Upstream())
+	resp.SetUpstream(up)
 	return resp, true
 }

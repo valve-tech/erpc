@@ -2,6 +2,7 @@ package consensus
 
 import (
 	"context"
+	"slices"
 
 	"github.com/erpc/erpc/common"
 )
@@ -19,6 +20,14 @@ import (
 // upstream could pad an agreed answer with whitespace, or with an ignored
 // field, to be named. Without the setting, only answers as large as the
 // winner qualify, so the client still gets one of the largest.
+//
+// A group of missing data can mix upstreams that answered empty, for a
+// markEmptyAsErrorMethods method, with ones that lack the data. There the
+// first empty answer wins, because it is an answer: routed order must not
+// decide between null and an error. Without consensus, eRPC also moves past
+// missing data and serves the empty answer. Only answers that arrived before
+// the round ended count; disputeFallbackTag makes it wait for all of them, up
+// to the wait limits.
 func (e *executor) attributeWinner(ctx context.Context, winner *slotResult, analysis *consensusAnalysis) {
 	if winner == nil || analysis == nil {
 		return
@@ -28,6 +37,7 @@ func (e *executor) attributeWinner(ctx context.Context, winner *slotResult, anal
 	if group == nil {
 		return
 	}
+	onlyEmpty := winner.Result == nil && slices.ContainsFunc(group.Results, answeredEmpty)
 	for _, u := range routed {
 		for _, r := range group.Results {
 			if r == nil || r.Upstream == nil || r.Upstream.Id() != u.Id() {
@@ -38,12 +48,21 @@ func (e *executor) attributeWinner(ctx context.Context, winner *slotResult, anal
 				(e.disputeFallbackTag != "" || r.CachedResponseSize == current.CachedResponseSize):
 				winner.Result = r.Result
 				return
-			case winner.Result == nil && r.Err != nil:
+			case winner.Result == nil && r.Err != nil && (!onlyEmpty || answeredEmpty(r)):
 				winner.Error = r.Err
 				return
 			}
 		}
 	}
+}
+
+// answeredEmpty reports that r is an empty answer turned into missing data.
+func answeredEmpty(r *execResult) bool {
+	if r == nil {
+		return false
+	}
+	_, _, ok := common.ReplacedEmptyAnswer(r.Err)
+	return ok
 }
 
 // winningMember finds the member that winner's answer or error came from. An
