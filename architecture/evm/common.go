@@ -72,6 +72,7 @@ func normalizeEmptyArrayResponse(
 	nnr.SetRetries(rs.Retries())
 	nnr.SetHedges(rs.Hedges())
 	nnr.SetUpstream(u)
+	nnr.InheritSource(rs)
 	rq.SetLastValidResponse(ctx, nnr)
 	rs.Release()
 	return nnr, nil

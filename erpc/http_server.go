@@ -1468,7 +1468,7 @@ func writeResponseMetadataHeaders(ctx context.Context, res interface{}, w http.R
 		}
 		if common.ServedLocally(rm) {
 			w.Header().Set("X-ERPC-Served-Local", "true")
-		} else if ups := rm.UpstreamId(); ups != "" {
+		} else if ups := common.SuppliedBy(rm); ups != "" {
 			w.Header().Set("X-ERPC-Upstream", ups)
 		}
 	}
@@ -1760,7 +1760,7 @@ func (s *HttpServer) writeBatchExecHeaders(ctx context.Context, w http.ResponseW
 				entry = "c"
 			} else if common.ServedLocally(rm) {
 				entry = "l"
-			} else if id := rm.UpstreamId(); id != "" {
+			} else if id := common.SuppliedBy(rm); id != "" {
 				idx, seen := servedIndex[id]
 				if !seen {
 					idx = len(servedIds)

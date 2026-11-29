@@ -71,9 +71,7 @@ func (m *Multiplexer) Close(ctx context.Context, resp *common.NormalizedResponse
 					multiplexerResp := common.NewNormalizedResponse()
 					multiplexerResp.SetUpstream(resp.Upstream())
 					multiplexerResp.SetFromCache(resp.FromCache())
-					if resp.IsLocal() {
-						multiplexerResp.MarkLocal()
-					}
+					multiplexerResp.InheritSource(resp)
 					multiplexerResp.SetAttempts(resp.Attempts())
 					multiplexerResp.SetRetries(resp.Retries())
 					multiplexerResp.SetHedges(resp.Hedges())

@@ -418,11 +418,12 @@ func networkPreForward_eth_getLogs(ctx context.Context, n common.Network, ups []
 	if dirs := nrq.Directives(); dirs != nil {
 		skipCache = dirs.SkipCacheRead
 	}
+	ctx, pieces := withPieces(ctx)
 	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, nrq, subRequests, skipCache, "")
 	if err != nil {
 		return true, nil, err
 	}
-	return true, common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(merged).SetFromCache(fromCache), nil
+	return true, pieces.supplied(common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(merged).SetFromCache(fromCache)), nil
 }
 
 // cacheLogsHead is the newest block the cache req reads holds for its
@@ -561,11 +562,12 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 	if dirs := nrq.Directives(); dirs != nil {
 		skipCache = dirs.SkipCacheRead
 	}
+	ctx, pieces := withPieces(ctx)
 	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, nrq, subRequests, skipCache, up.Id())
 	if err != nil {
 		return true, nil, err
 	}
-	return true, common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetUpstream(up), nil
+	return true, pieces.supplied(common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(merged).SetFromCache(fromCache).SetUpstream(up)), nil
 }
 
 func upstreamPostForward_eth_getLogs(ctx context.Context, n common.Network, u common.Upstream, rq *common.NormalizedRequest, rs *common.NormalizedResponse, re error) (*common.NormalizedResponse, error) {
@@ -623,6 +625,7 @@ func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *c
 	if dirs := rq.Directives(); dirs != nil {
 		skipCacheRead = dirs.SkipCacheRead
 	}
+	ctx, pieces := withPieces(ctx)
 	merged, fromCache, err := executeGetLogsSubRequests(ctx, n, rq, subs, skipCacheRead, "")
 	if err != nil {
 		return rs, re
@@ -630,7 +633,7 @@ func networkPostForward_eth_getLogs(ctx context.Context, n common.Network, rq *c
 	if rs != nil {
 		rs.Release()
 	}
-	return common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache), nil
+	return pieces.supplied(common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache)), nil
 }
 
 type GetLogsMultiResponseWriter struct {
@@ -1034,6 +1037,7 @@ func executeGetLogsSubRequests(ctx context.Context, n common.Network, r *common.
 			}
 			responses[i] = jrrc
 			fromCacheSr[i] = rs.FromCache()
+			notePiece(ctx, rs)
 			mu.Unlock()
 			rs.Release()
 		}(sr, idx)

@@ -210,12 +210,13 @@ func networkPreForward_trace_filter(ctx context.Context, n common.Network, ups [
 		if dirs := nrq.Directives(); dirs != nil {
 			skipCache = dirs.SkipCacheRead
 		}
+		ctx, pieces := withPieces(ctx)
 		mergedResponse, fromCache, err := executeTraceFilterSubRequests(ctx, n, nrq, subRequests, skipCache)
 		if err != nil {
 			return true, nil, err
 		}
 
-		nrs := common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(mergedResponse).SetFromCache(fromCache)
+		nrs := pieces.supplied(common.NewNormalizedResponse().WithRequest(nrq).WithJsonRpcResponse(mergedResponse).SetFromCache(fromCache))
 		nrq.SetLastValidResponse(ctx, nrs)
 		return true, nrs, nil
 	}
@@ -266,6 +267,7 @@ func networkPostForward_trace_filter(ctx context.Context, n common.Network, rq *
 	if dirs := rq.Directives(); dirs != nil {
 		skipCacheRead = dirs.SkipCacheRead
 	}
+	ctx, pieces := withPieces(ctx)
 	merged, fromCache, err := executeTraceFilterSubRequests(ctx, n, rq, subs, skipCacheRead)
 	if err != nil {
 		return rs, re
@@ -273,7 +275,7 @@ func networkPostForward_trace_filter(ctx context.Context, n common.Network, rq *
 	if rs != nil {
 		rs.Release()
 	}
-	return common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache), nil
+	return pieces.supplied(common.NewNormalizedResponse().WithRequest(rq).WithJsonRpcResponse(merged).SetFromCache(fromCache)), nil
 }
 
 // upstreamPreForward_trace_filter performs block range availability checking
@@ -590,6 +592,7 @@ func executeTraceFilterSubRequests(ctx context.Context, n common.Network, r *com
 			}
 			responses[i] = jrrc
 			fromCacheSr[i] = rs.FromCache()
+			notePiece(ctx, rs)
 			mu.Unlock()
 			rs.Release()
 		}(sr, idx)

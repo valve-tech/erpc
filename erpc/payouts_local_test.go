@@ -183,4 +183,16 @@ func TestLocalMark(t *testing.T) {
 		require.Equal(t, local, m.resp.IsLocal())
 		require.Equal(t, "up", m.resp.UpstreamId())
 	}
+
+	// A merged answer's supplier outranks an upstream set later, and a shared
+	// reply keeps it.
+	for _, supplier := range []string{"", "other"} {
+		leader := routedResponse(t, "eth_getLogs")
+		leader.SetSupplier(supplier)
+		leader.SetUpstream(up)
+		m := NewMultiplexer("h")
+		m.Close(context.Background(), leader, nil)
+		require.Equal(t, supplier, common.SuppliedBy(leader))
+		require.Equal(t, supplier, common.SuppliedBy(m.resp))
+	}
 }
