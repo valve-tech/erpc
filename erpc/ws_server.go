@@ -332,7 +332,7 @@ func (wsc *WsConnection) handleMessage(raw []byte) {
 	case *common.NormalizedResponse:
 		err = wsc.writeNormalizedResponse(v)
 	default:
-		if err = wsc.writeJSON(wsc.costBlock(ctx, []interface{}{v}), v); err != nil {
+		if err = wsc.writeJSON(wsc.withSource(ctx, wsc.costBlock(ctx, []interface{}{v}), false, v), v); err != nil {
 			wsc.logger.Debug().Err(err).Str("connId", wsc.id).Msg("failed to write error response")
 		}
 	}
@@ -515,7 +515,7 @@ func (wsc *WsConnection) handleBatch(ctx context.Context, raw []byte, startedAt 
 	}
 	costs := wsc.costBlock(ctx, ran)
 	if len(replies) > 0 {
-		wsc.writeBatchResponse(costs, replies)
+		wsc.writeBatchResponse(wsc.withSource(ctx, costs, true, replies...), replies)
 	} else {
 		wsc.writeMeteringOnly(costs)
 	}
@@ -617,7 +617,7 @@ func (wsc *WsConnection) writeJSON(costs []byte, v interface{}) error {
 // that write their own reply (the passthrough subscription path).
 func (wsc *WsConnection) writeErrorResponse(nq *common.NormalizedRequest, origErr error, startedAt *time.Time, includeDetails *bool) {
 	errBody := processErrorBody(wsc.logger, startedAt, nq, origErr, includeDetails, wsc.architecture)
-	if err := wsc.writeJSON(wsc.costBlock(wsc.ctx, []interface{}{errBody}), errBody); err != nil {
+	if err := wsc.writeJSON(wsc.withSource(wsc.ctx, wsc.costBlock(wsc.ctx, []interface{}{errBody}), false, errBody), errBody); err != nil {
 		wsc.logger.Debug().Err(err).Str("connId", wsc.id).Msg("failed to write error response")
 	}
 }
@@ -637,7 +637,7 @@ func (wsc *WsConnection) writeError(code int, message string) {
 func (wsc *WsConnection) writeNormalizedResponse(resp *common.NormalizedResponse) error {
 	// Release even when the write never starts (connection closed or broken).
 	defer func() { go resp.Release() }()
-	err := wsc.writeMessage(wsc.costBlock(wsc.ctx, []interface{}{resp}), func(w io.Writer) error {
+	err := wsc.writeMessage(wsc.withSource(wsc.ctx, wsc.costBlock(wsc.ctx, []interface{}{resp}), false, resp), func(w io.Writer) error {
 		_, err := resp.WriteTo(w)
 		return err
 	})

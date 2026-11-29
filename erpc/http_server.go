@@ -1825,6 +1825,7 @@ func (s *HttpServer) writeBatchExecHeaders(ctx context.Context, w http.ResponseW
 		w.Header().Set("X-ERPC-Served-Ids", strings.Join(servedIds, ";"))
 	}
 	w.Header().Set("X-ERPC-Served", strings.Join(served, ","))
+	writeBatchWithoutReference(w, items)
 
 	setInt(w, "X-ERPC-Attempts", total.Attempts)
 	setInt(w, "X-ERPC-Upstream-Attempts", total.UpstreamAttempts)

@@ -354,7 +354,7 @@ func newJsonRpcResultResponse(nq *common.NormalizedRequest, jrReq *common.JsonRp
 	jrr := &common.JsonRpcResponse{}
 	_ = jrr.SetID(jrReq.ID)
 	jrr.SetResult(result)
-	return common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrr)
+	return common.NewNormalizedResponse().WithRequest(nq).WithJsonRpcResponse(jrr).MarkLocal()
 }
 
 func (sm *SubscriptionManager) recordSuccessMetrics(
