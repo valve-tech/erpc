@@ -2349,8 +2349,11 @@ type ConsensusPolicyConfig struct {
 	// DisputeFallbackTag names the trusted upstreams by tag (wildcards
 	// allowed). When a round has no winner, the client gets the first answer
 	// in routed order from one of them, else from any participant, instead of
-	// an error. Every disagreement is exported, and only a majority lowers a
-	// score. Empty (the default) keeps disputeBehavior and scoring unchanged.
+	// an error. Every round waits for all its answers, up to its wait limits.
+	// Differing answers are exported, and only a majority lowers a score. Set
+	// preferLargerResponses and preferNonEmpty to false with it: both let one
+	// longer or non-empty answer end the round without a winner, so a wrong
+	// one costs no score. Empty (the default) changes nothing.
 	DisputeFallbackTag string `yaml:"disputeFallbackTag,omitempty" json:"disputeFallbackTag,omitempty"`
 	// fireAndForgetSet is true when YAML or JSON contained the key, including
 	// an explicit false. A Go composite literal does not set it.

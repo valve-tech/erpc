@@ -16,8 +16,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// disputeRound sends one request through the sampling policy. answers and
-// tags are by host: rpc1..rpc4 (primary-1, primary-2, fallback-1, fallback-2).
+// disputeRound sends one request through the sampling policy. answers and slow
+// (1 to 4, or 0 for none) are by host: rpc1..rpc4 (primary-1, primary-2, fallback-1, fallback-2).
 type disputeRound struct {
 	answer, upstream, errText string
 	withoutReference          bool
@@ -25,31 +25,40 @@ type disputeRound struct {
 	marked                    []string
 }
 
-func runDisputeRound(t *testing.T, fallbackTag string, answers [4]string, order []string) disputeRound {
+func runDisputeRound(t *testing.T, fallbackTag, method, params string, slow int, answers [4]string, order []string) disputeRound {
 	t.Helper()
-	const method = "eth_getBalance"
 	defer util.ResetGock()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	dir := t.TempDir()
 	policy := samplingConsensusPolicy(t)
 	policy.DisputeFallbackTag = fallbackTag
+	// No wait limits, so a slow answer is always counted.
+	policy.MaxWaitOnResult, policy.MaxWaitOnEmpty = &common.AdaptiveDuration{}, &common.AdaptiveDuration{}
 	policy.MisbehaviorsDestination = &common.MisbehaviorsDestinationConfig{Type: common.MisbehaviorsDestinationTypeFile, Path: dir}
 	require.NoError(t, policy.SetDefaults())
 	network, ups, mt := setupFailoverFixture(t, ctx, failoverFixtureOpts{
 		primaryLatest: "0x3ea", fallbackLatest: "0x3ea", configure: samplingUpstreams,
 		failsafe: []*common.FailsafeConfig{{MatchMethod: "*", Consensus: policy}},
+		network: func(cfg *common.NetworkConfig) {
+			cfg.Evm.MarkEmptyAsErrorMethods = common.DefaultMarkEmptyAsErrorMethods()
+			cfg.DirectiveDefaults = &common.DirectiveDefaultsConfig{RetryEmpty: util.BoolPtr(true)}
+		},
 		mocks: func() {
 			for i, a := range answers {
-				gock.New(fmt.Sprintf("http://rpc%d.localhost", i+1)).Post("").Persist().
+				m := gock.New(fmt.Sprintf("http://rpc%d.localhost", i+1)).Post("").Persist().
 					Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), method) }).
-					Reply(200).JSON([]byte(`{"jsonrpc":"2.0","id":1,` + a + `}`))
+					Reply(200)
+				if i+1 == slow {
+					m = m.Delay(200 * time.Millisecond)
+				}
+				m.JSON([]byte(`{"jsonrpc":"2.0","id":1,` + a + `}`))
 			}
 		},
 	})
 	network.PinUpstreamOrderForTest(order...)
 
-	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":["0xdead","0x3d0"]}`))
+	req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":[` + params + `]}`))
 	req.SetNetwork(network)
 	resp, err := network.Forward(ctx, req)
 	out := disputeRound{withoutReference: req.ExecState().Snapshot().ConsensusWithoutReference}
@@ -84,6 +93,8 @@ func TestDisputeFallbackTag(t *testing.T) {
 	ok := func(v string) string { return `"result":"` + v + `"` }
 	missing := `"error":{"code":-32000,"message":"missing trie node abc"}`
 	revert := `"error":{"code":3,"message":"execution reverted"}`
+	const balance, balanceParams = "eth_getBalance", `"0xdead","0x3d0"`
+	txHash := fmt.Sprintf("0x%064x", 1)
 	ownFirst := []string{"primary-1", "primary-2", "fallback-1", "fallback-2"}
 
 	for _, tc := range []struct {
@@ -95,7 +106,18 @@ func TestDisputeFallbackTag(t *testing.T) {
 		records          int
 		suspect, unref   bool
 		marked           []string
+		method, params   string // eth_getBalance when empty
+		slow             int
 	}{
+		// A wrong provider must not dodge the check by being longer, by
+		// answering last, or by making up data others say does not exist.
+		{name: "LongerWrongAnswerIsMarked", answers: [4]string{ok("0xa"), ok("0xa"), ok("0xbbbbbbbbbbbb"), ok("0xa")}, answer: "0xa", records: 1, marked: []string{"fallback-1"}},
+		{name: "LateWrongAnswerIsMarked", answers: [4]string{ok("0xa"), ok("0xa"), ok("0xb"), ok("0xa")}, slow: 3, answer: "0xa", records: 1, marked: []string{"fallback-1"}},
+		{name: "MadeUpCallDataIsMarked", method: "eth_call", params: `{"to":"0xdead","data":"0x"},"0x3d0"`,
+			answers: [4]string{ok("0x"), ok("0x"), ok("0xbb"), ok("0x")}, answer: "0x", records: 1, marked: []string{"fallback-1"}},
+		{name: "MadeUpTransactionIsExported", method: "eth_getTransactionByHash", params: `"` + txHash + `"`,
+			answers: [4]string{`"result":null`, `"result":null`, `"result":{"hash":"` + txHash + `","blockNumber":"0x1"}`, `"result":null`},
+			answer:  "null", upstream: "primary-1", records: 1},
 		{name: "AllAgree", answers: [4]string{ok("0xa"), ok("0xa"), ok("0xa"), ok("0xa")}, answer: "0xa"},
 		{name: "ProviderWrongIsMarked", answers: [4]string{ok("0xa"), ok("0xa"), ok("0xb"), ok("0xa")}, answer: "0xa", records: 1, marked: []string{"fallback-1"}},
 		{name: "TieAgainstBothOwnNodesMarksNobody", answers: [4]string{ok("0xa"), ok("0xa"), ok("0xb"), ok("0xb")}, answer: "0xa", records: 1, suspect: true},
@@ -117,7 +139,11 @@ func TestDisputeFallbackTag(t *testing.T) {
 			if order == nil {
 				order = ownFirst
 			}
-			got := runDisputeRound(t, "rank:1", tc.answers, order)
+			method, params := tc.method, tc.params
+			if method == "" {
+				method, params = balance, balanceParams
+			}
+			got := runDisputeRound(t, "rank:1", method, params, tc.slow, tc.answers, order)
 			if tc.errText != "" {
 				require.Contains(t, got.errText, tc.errText)
 			} else {
@@ -138,7 +164,7 @@ func TestDisputeFallbackTag(t *testing.T) {
 	}
 
 	t.Run("UnsetKeepsTheDispute", func(t *testing.T) {
-		got := runDisputeRound(t, "", [4]string{ok("0xa"), ok("0xb"), ok("0xa"), ok("0xb")}, ownFirst)
+		got := runDisputeRound(t, "", balance, balanceParams, 0, [4]string{ok("0xa"), ok("0xb"), ok("0xb"), ok("0xb")}, ownFirst)
 		require.Contains(t, got.errText, "ErrConsensusCompositionDispute")
 		require.Empty(t, got.records)
 		require.False(t, got.withoutReference)

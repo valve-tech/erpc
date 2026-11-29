@@ -596,13 +596,15 @@ func (e *executor) runAnalyzer(
 		analysis = newConsensusAnalysis(e.logger, ctx, e.config, responses)
 		analysisResponses = len(responses)
 		winner = e.determineWinner(ctx, lg, analysis)
-		// A round with no winner waits for every answer: the trusted one may
-		// still be on its way.
-		wait := e.disputeFallbackTag != "" && isUnresolved(winner)
+		// With disputeFallbackTag the round waits for every answer, up to its
+		// wait limits. Stopping once enough agree would let an upstream skip
+		// the check by answering late.
+		wait := e.disputeFallbackTag != ""
 		if reason, ok := e.shouldShortCircuit(winner, analysis); ok && !wait {
 			shortCircuited = true
 			shortCircuitReason = reason
 
+			e.attributeWinner(ctx, winner, analysis)
 			markWinningParticipants(originalReq, winner, analysis)
 			// Release caller immediately. The winner won't change even if
 			// more responses arrive.
@@ -646,6 +648,7 @@ func (e *executor) runAnalyzer(
 			analysis = newConsensusAnalysis(e.logger, ctx, e.config, responses)
 			winner = e.determineWinner(ctx, lg, analysis)
 		}
+		e.attributeWinner(ctx, winner, analysis)
 		markWinningParticipants(originalReq, winner, analysis)
 	}
 	// winner stays the round's verdict for tracking; served is the client's.
@@ -1842,7 +1845,7 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 	if collectParticipants {
 		allParticipants = make([]participantInfo, 0, analysis.totalParticipants)
 	}
-	var misbehavingCount, unmarkedCount int
+	var misbehavingCount int
 	marksScores := e.marksScores(winner, consensusGroup, analysis)
 
 	for _, group := range analysis.groups {
@@ -1972,7 +1975,6 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 				// Only count as misbehavior if consensus is also data (not error)
 				if consensusGroup.ResponseType == ResponseTypeEmpty || consensusGroup.ResponseType == ResponseTypeNonEmpty {
 					if !marksScores {
-						unmarkedCount++
 						continue
 					}
 					misbehavingCount++
@@ -2013,7 +2015,7 @@ func (e *executor) trackAndPunishMisbehavingUpstreams(lg *zerolog.Logger, req *c
 	}
 
 	// Export and log participants if misbehavior was found
-	disagreed := e.disputeFallbackTag != "" && (unmarkedCount > 0 || isDisagreement(winner))
+	disagreed := e.disputeFallbackTag != "" && (isDisagreement(winner) || answersDiffer(analysis))
 	if misbehavingCount > 0 || disagreed {
 		// Export full event if configured
 		if e.exporter != nil {

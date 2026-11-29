@@ -88,6 +88,21 @@ func (e *executor) settleDispute(ctx context.Context, winner *slotResult, analys
 	return &disputeOutcome{}
 }
 
+// answersDiffer reports that the participants fall into two or more groups,
+// infrastructure errors aside. Missing data counts here: an upstream's null
+// becomes missing data for markEmptyAsErrorMethods, so a made-up answer can
+// stand against it. Whoever reads the record must ask again to tell a null
+// from data that upstream does not have.
+func answersDiffer(analysis *consensusAnalysis) bool {
+	n := 0
+	for _, g := range analysis.groups {
+		if g.ResponseType != ResponseTypeInfrastructureError {
+			n++
+		}
+	}
+	return n > 1
+}
+
 // marksScores reports whether a disagreement with group may lower a score.
 // With disputeFallbackTag it needs a resolved round and more than half of
 // the valid participants: a tie or a dispute proves nobody wrong.

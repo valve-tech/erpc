@@ -16,12 +16,16 @@ import (
 
 // samplingConsensusPolicy is the payout plan's sampling policy: both own
 // replicas (rank:1) must be in the winning group, one provider must take
-// part, and the fourth participant is any other upstream.
+// part, and the fourth participant is any other upstream. Both preferences
+// are off: each lets one longer or non-empty answer end the round without a
+// winner, and then a wrong answer costs its upstream nothing.
 func samplingConsensusPolicy(t *testing.T) *common.ConsensusPolicyConfig {
 	t.Helper()
 	p := &common.ConsensusPolicyConfig{
-		MaxParticipants:    4,
-		AgreementThreshold: 2,
+		MaxParticipants:       4,
+		AgreementThreshold:    2,
+		PreferLargerResponses: util.BoolPtr(false),
+		PreferNonEmpty:        util.BoolPtr(false),
 		RequiredParticipants: []*common.ConsensusRequiredParticipant{
 			{Tag: "rank:1", MinParticipants: 2, MinAgreement: 2},
 			{Tag: "role:provider", MinParticipants: 1},
