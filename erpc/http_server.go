@@ -1750,8 +1750,9 @@ func (s *HttpServer) writeBatchExecHeaders(ctx context.Context, w http.ResponseW
 	for _, item := range items {
 		entry := "-"
 		// A failed item (an error body, or a response that carries a JSON-RPC
-		// error) gets "-" even when it names an upstream.
-		if rm := lookupResponseMetadata(item); rm != nil && !batchItemFailed(item) {
+		// error) gets "-" even when it names an upstream. A revert does not:
+		// it is the upstream's answer.
+		if rm := lookupResponseMetadata(item); rm != nil && (!batchItemFailed(item) || isRevertReply(item)) {
 			if rm.FromCache() {
 				entry = "c"
 			} else if id := rm.UpstreamId(); id != "" {
@@ -2123,7 +2124,7 @@ func buildErrorResponseBody(nq *common.NormalizedRequest, err, origErr error, in
 	// is marked WithRetryableTowardNetwork(false) to stop futile sequencer failover
 	// — orderCauses then sorts it last and the strict-greater scan drops it. Losing
 	// that 429 makes clients resubmit the transaction instead of backing off.
-	causeForStatus := err
+	causeForStatus := withAnsweringUpstream(origErr, err)
 	err = common.TranslateToJsonRpcException(err)
 	var jsonrpcVersion string = "2.0"
 	var reqId interface{} = nil
