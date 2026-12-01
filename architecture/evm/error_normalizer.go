@@ -1085,7 +1085,7 @@ func ExtractJsonRpcError(r *http.Response, nr *common.NormalizedResponse, jr *co
 		result := jr.GetResultString()
 		dt := result
 		// keccak256("Error(string)")
-		if len(dt) > 11 && dt[1:11] == "0x08c379a0" {
+		if len(dt) > 11 && dt[1:11] == "0x08c379a0" && resultMayBeRevert(nr) {
 			return common.NewErrEndpointExecutionException(
 				common.NewErrJsonRpcExceptionInternal(
 					0,
