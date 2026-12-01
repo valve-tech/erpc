@@ -172,7 +172,7 @@ tables and exact defaults live in each page's agent section.
 17. Unauthorized (HTTP 401/403) → `ErrEndpointUnauthorized`
 18. Fallback → `ErrEndpointServerSideException`
 
-Special: a `0x08c379a0` prefix in a successful HTTP 200 result (`dt[1:11]`, not `dt[0:10]` — offset 0 is the JSON quote character) signals an EVM revert even with a 200 status.
+Special: a `0x08c379a0` prefix in a successful HTTP 200 result (`dt[1:11]`, not `dt[0:10]` — offset 0 is the JSON quote character) signals an EVM revert even with a 200 status. This applies only to `eth_call` and `eth_estimateGas`, or when there is no method to check. Every other method returns its result unchanged.
 
 **gRPC error mapping.** BDS error codes take precedence when present in gRPC status details: `UNSUPPORTED_BLOCK_TAG`/`UNSUPPORTED_METHOD` → `ErrEndpointUnsupported`; `RANGE_OUTSIDE_AVAILABLE` → `ErrEndpointMissingData`; `RANGE_TOO_LARGE` → `ErrEndpointRequestTooLarge`; `RATE_LIMITED` → `ErrEndpointCapacityExceeded`; `TIMEOUT_ERROR`/`INTERNAL_ERROR` → `ErrEndpointServerSideException`. Without BDS: `Unimplemented` → Unsupported; `InvalidArgument` → ClientSide (non-network-retryable); `ResourceExhausted` → CapacityExceeded; `NotFound`/`OutOfRange` → MissingData.
 
