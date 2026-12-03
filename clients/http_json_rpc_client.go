@@ -604,7 +604,8 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(requests map[interface{}
 				id = jrResp.ID()
 			}
 			if id == nil {
-				c.logger.Warn().Msgf("unexpected response received without ID: %s", bodyStr)
+				// The body and ids are customer data; log the event only.
+				c.logger.Warn().Msg("unexpected batch response item without ID")
 			} else if req, ok := requests[id]; ok {
 				nr := common.NewNormalizedResponse().WithRequest(req.request).WithJsonRpcResponse(jrResp)
 				if err != nil {
@@ -628,7 +629,7 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(requests map[interface{}
 				}
 				delete(requests, id)
 			} else {
-				c.logger.Warn().Msgf("unexpected response received with ID: %s", id)
+				c.logger.Warn().Msg("unexpected batch response item with an unknown ID")
 			}
 		}
 		// Handle any remaining requests that didn't receive a response
@@ -638,7 +639,7 @@ func (c *GenericHttpJsonRpcClient) processBatchResponse(requests map[interface{}
 			anyMissingId = true
 		}
 		if anyMissingId {
-			c.logger.Error().Str("response", string(bodyBytes)).Msgf("some requests did not receive a response (matching ID)")
+			c.logger.Error().Int("unanswered", len(requests)).Msg("some requests did not receive a response (matching ID)")
 		}
 	} else if rootNode.TypeSafe() == ast.V_OBJECT {
 		// Single object response

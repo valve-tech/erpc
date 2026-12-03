@@ -60,7 +60,7 @@ func init() {
 	if logLevel := os.Getenv("LOG_LEVEL"); logLevel != "" {
 		level, err := zerolog.ParseLevel(logLevel)
 		if err != nil {
-			log.Warn().Msgf("invalid log level '%s', defaulting to 'debug': %s", logLevel, err)
+			log.Warn().Msg("invalid LOG_LEVEL; ignoring it")
 		} else {
 			zerolog.SetGlobalLevel(level)
 		}
@@ -380,7 +380,7 @@ func getConfig(
 			// what an unset LOG_LEVEL leaves, which is what the same file
 			// already does at the other end (see init), and the warning is
 			// what separates the two events for the operator.
-			logger.Warn().Msgf("invalid log level '%s', keeping '%s': %s", lvl, cfg.LogLevel, err)
+			logger.Warn().Msg("invalid LOG_LEVEL; keeping the configured logLevel")
 		} else {
 			cfg.LogLevel = level.String()
 			zerolog.SetGlobalLevel(level)

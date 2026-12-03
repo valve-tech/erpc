@@ -481,8 +481,10 @@ func TestLogLevelEnv_AnUnreadableValueCostsNothingButTheOverride(t *testing.T) {
 	require.Equal(t, "debug", cfg.LogLevel,
 		"an unreadable LOG_LEVEL must not overwrite the config value either")
 
-	require.Contains(t, logs, "not-a-level",
-		"the warning must quote the value the operator actually typed")
+	require.Contains(t, logs, "invalid LOG_LEVEL",
+		"the operator must see that LOG_LEVEL was ignored")
+	require.NotContains(t, logs, "not-a-level",
+		"the raw value must stay out of the log")
 	require.NotContains(t, logs, "defaulting to 'debug'",
 		"the message must not promise a level the code does not install")
 
