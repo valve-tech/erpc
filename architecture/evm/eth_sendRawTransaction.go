@@ -247,6 +247,11 @@ func verifyAndHandleNonceTooLow(
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
+	// Only our own transaction proves the send landed; any other answer keeps the rejection.
+	if returnedHash, peekErr := jrr.PeekStringByPath(ctx, "hash"); peekErr != nil || !strings.EqualFold(returnedHash, txHash) {
+		return nil, createNormalizedNonceTooLowError(originalErr)
+	}
+
 	// The transaction exists on-chain with the same hash, so this is idempotent
 	span.SetAttributes(attribute.Bool("tx_found", true))
 	span.SetAttributes(attribute.Bool("idempotent_success", true))
