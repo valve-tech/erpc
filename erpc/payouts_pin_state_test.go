@@ -60,6 +60,8 @@ func TestPinState(t *testing.T) {
 				answer = `"result":"0xa"`
 			}
 			var calls atomic.Int32
+			// Gock is process-wide: count only this subtest's request, not a late one from an earlier test.
+			addr := fmt.Sprintf("0x%040x", time.Now().UnixNano())
 			fs := &common.FailsafeConfig{MatchMethod: "*"}
 			if tc.consensus {
 				fs.Consensus = samplingConsensusPolicy(t)
@@ -80,7 +82,7 @@ func TestPinState(t *testing.T) {
 					for i := 1; i <= 4; i++ {
 						gock.New(fmt.Sprintf("http://rpc%d.localhost", i)).Post("").Persist().
 							Filter(func(r *http.Request) bool {
-								if !strings.Contains(util.SafeReadBody(r), "eth_getBalance") {
+								if !strings.Contains(util.SafeReadBody(r), addr) {
 									return false
 								}
 								if strings.HasPrefix(r.URL.Host, "rpc1.") || strings.HasPrefix(r.URL.Host, "rpc3.") {
@@ -104,7 +106,7 @@ func TestPinState(t *testing.T) {
 			}
 			policy.TickForTest(network.policyEngine, network.networkId, "*")
 
-			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["0xdead","0x3d0"]}`))
+			req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_getBalance","params":["` + addr + `","0x3d0"]}`))
 			req.SetNetwork(network)
 			req.SetDirectives(&common.RequestDirectives{UseUpstream: tc.pin})
 			_, err := network.Forward(ctx, req)
