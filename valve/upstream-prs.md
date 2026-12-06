@@ -27,11 +27,13 @@ Fork commit is the commit on `main` that carries the same change.
 | [#1180](https://github.com/erpc/erpc/pull/1180) | Pulled | consensus: hash missing-data by verdict | — | upstream merge `39392b73` | merged upstream |
 | [#1156](https://github.com/erpc/erpc/pull/1156) | Pulled | cacheKeySuffix isolates JSON-RPC cache partitions | — | upstream merge `39392b73` | merged upstream |
 | [#1179](https://github.com/erpc/erpc/pull/1179) | Pulled | grpc: opt-in client health checking for BDS pools | — | upstream merge `39392b73` | merged upstream |
+| [#1615](https://github.com/erpc/erpc/pull/1615) | Pulled | common: parse upstream responses without decoding the result | — | 5 cherry-picks (-x) in merge `e5196287` | open |
+| [#1620](https://github.com/erpc/erpc/pull/1620) | Pulled | cap upstream response bytes, skip the 0-follower multiplexer clone, WS arm64 decode | — | 2 cherry-picks (-x) in merge `e5196287` | open |
 
 To refresh the states:
 
 ```sh
-for n in 1217 1218 1219 1220 1221 1222 1223 1224 1226 1232 1197; do
+for n in 1217 1218 1219 1220 1221 1222 1223 1224 1226 1232 1197 1615 1620; do
   gh pr view $n -R erpc/erpc --json number,state -q '"#\(.number) \(.state)"'
 done
 ```
