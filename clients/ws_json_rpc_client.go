@@ -678,20 +678,20 @@ func (c *WsJsonRpcClient) recoverPanic(scope string) {
 func (c *WsJsonRpcClient) handleMessage(message []byte, epoch uint64) {
 	defer c.recoverPanic("ws-upstream-message")
 	if !isValidJSONObject(message) {
-		c.logger.Warn().Str("raw", string(message)).Msg("failed to parse websocket message")
+		c.logger.Warn().Int("bytes", len(message)).Msg("failed to parse websocket message")
 		return
 	}
 	src := util.B2Str(message)
 
 	idRaw, err := wsRawMember(src, "id")
 	if err != nil {
-		c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+		c.logger.Warn().Err(err).Int("bytes", len(message)).Msg("failed to parse websocket message")
 		return
 	}
 	var id interface{}
 	if len(idRaw) > 0 {
 		if err := common.SonicCfg.UnmarshalFromString(idRaw, &id); err != nil {
-			c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+			c.logger.Warn().Err(err).Int("bytes", len(message)).Msg("failed to parse websocket message")
 			return
 		}
 	}
@@ -737,20 +737,20 @@ func (c *WsJsonRpcClient) handleMessage(message []byte, epoch uint64) {
 
 	methodRaw, err := wsRawMember(src, "method")
 	if err != nil {
-		c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+		c.logger.Warn().Err(err).Int("bytes", len(message)).Msg("failed to parse websocket message")
 		return
 	}
 	var method string
 	if len(methodRaw) > 0 {
 		if err := common.SonicCfg.UnmarshalFromString(methodRaw, &method); err != nil {
-			c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+			c.logger.Warn().Err(err).Int("bytes", len(message)).Msg("failed to parse websocket message")
 			return
 		}
 	}
 	if method != "" {
 		paramsRaw, err := wsRawMember(src, "params")
 		if err != nil {
-			c.logger.Warn().Err(err).Str("raw", string(message)).Msg("failed to parse websocket message")
+			c.logger.Warn().Err(err).Int("bytes", len(message)).Msg("failed to parse websocket message")
 			return
 		}
 		var params []byte
@@ -761,7 +761,7 @@ func (c *WsJsonRpcClient) handleMessage(message []byte, epoch uint64) {
 		return
 	}
 
-	c.logger.Debug().Str("raw", string(message)).Msg("received unhandled websocket message")
+	c.logger.Debug().Int("bytes", len(message)).Msg("received unhandled websocket message")
 }
 
 func isValidJSONObject(data []byte) bool {
