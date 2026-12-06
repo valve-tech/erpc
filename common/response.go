@@ -737,6 +737,7 @@ func CopyResponseForRequest(ctx context.Context, resp *NormalizedResponse, req *
 	r.SetHedges(resp.Hedges())
 	r.SetEvmBlockRef(resp.EvmBlockRef())
 	r.SetEvmBlockNumber(resp.EvmBlockNumber())
+	r.InheritSource(resp)
 
 	// Re-read under the read lock rather than reusing the value parsed above: the
 	// lock is what keeps Release() from freeing the parsed response while Clone
