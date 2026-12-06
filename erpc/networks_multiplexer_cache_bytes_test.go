@@ -73,7 +73,7 @@ func TestNetwork_MultiplexerAndMemoryCache_ByteSafety(t *testing.T) {
 				MaxTotalSize: "100MB",
 			})
 			require.NoError(t, err)
-			t.Cleanup(func() { memConn.Close() })
+			t.Cleanup(func() { _ = memConn.Close() })
 
 			compEnabled := tc.compression
 			cacheCfg := &common.CacheConfig{
@@ -84,7 +84,7 @@ func TestNetwork_MultiplexerAndMemoryCache_ByteSafety(t *testing.T) {
 					Threshold: 1024,
 				},
 			}
-			cacheCfg.SetDefaults()
+			require.NoError(t, cacheCfg.SetDefaults())
 			cache, err := evm.NewEvmJsonRpcCache(ctx, &log.Logger, cacheCfg)
 			require.NoError(t, err)
 

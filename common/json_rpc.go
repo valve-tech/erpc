@@ -442,7 +442,7 @@ func invalidJSONEscapeAt(data []byte) int {
 				return i
 			}
 			for _, c := range data[i+1 : i+5] {
-				if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+				if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
 					return i
 				}
 			}
