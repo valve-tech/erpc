@@ -2,7 +2,6 @@ package data
 
 import (
 	"context"
-	"encoding/base64"
 	"fmt"
 	"io"
 	"strings"
@@ -314,9 +313,8 @@ func TestPostgreSQLConnector_DatabasePaths(t *testing.T) {
 		require.Len(t, third, 1, "seven rows at three per page leaves one on the last page")
 		assert.Empty(t, thirdToken, "the walk must end when the table does")
 
-		// An explicit offset token still works, which is how a caller built
-		// one before List handed any out.
-		fromOffset, _, err := c.List(ctx, ConnectorMainIndex, 3, encodeOffsetToken(t, 3))
+		// A token built from the last row of the first page reaches the next page.
+		fromOffset, _, err := c.List(ctx, ConnectorMainIndex, 3, keysetToken(t, items[len(items)-1]))
 		require.NoError(t, err)
 		require.Len(t, fromOffset, 3)
 		assert.Equal(t, second[0].PartitionKey, fromOffset[0].PartitionKey,
@@ -512,7 +510,3 @@ func TestPostgreSQLConnector_SchemaAndListenerPaths(t *testing.T) {
 }
 
 // encodeOffsetToken builds the pagination token List would emit for an offset.
-func encodeOffsetToken(t *testing.T, offset int) string {
-	t.Helper()
-	return base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf(`{"offset":%d}`, offset)))
-}
