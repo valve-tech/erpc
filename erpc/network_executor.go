@@ -176,7 +176,9 @@ func (e *networkExecutor) EmptyResultAccept() []string {
 // hold for the upstream that produced it.
 func (e *networkExecutor) acceptsEmptyResult(method string, resp *common.NormalizedResponse) bool {
 	if slices.Contains(e.EmptyResultAccept(), method) {
-		return resp == nil || common.AcceptedEmptyIsFinal(resp.Upstream(), method, resp.Request())
+		// A consensus round settles an empty by agreement among its
+		// participants, so the single-upstream head check does not apply.
+		return resp == nil || e.HasConsensus() || common.AcceptedEmptyIsFinal(resp.Upstream(), method, resp.Request())
 	}
 	if !emptyForEmptyBlock(method) ||
 		(e != nil && e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.EmptyResultAccept != nil) {
