@@ -170,15 +170,25 @@ func (e *networkExecutor) EmptyResultAccept() []string {
 	return e.emptyResultAccept
 }
 
+// responseRunsConsensus reports whether resp answers a request that Run
+// voted through consensus. A response with no request ran no consensus.
+func (e *networkExecutor) responseRunsConsensus(resp *common.NormalizedResponse) bool {
+	req := resp.Request()
+	return req != nil && e.runsConsensus(req)
+}
+
 // acceptsEmptyResult reports whether an empty result for method is a final
 // answer under this executor's emptyResultAccept list. For a method in
 // evm.emptyResultHeadCheckMethods, common.AcceptedEmptyIsFinal must also
-// hold for the upstream that produced it.
+// hold for the upstream that produced it, unless the request runs consensus.
 func (e *networkExecutor) acceptsEmptyResult(method string, resp *common.NormalizedResponse) bool {
 	if slices.Contains(e.EmptyResultAccept(), method) {
 		// A consensus round settles an empty by agreement among its
 		// participants, so the single-upstream head check does not apply.
-		return resp == nil || e.HasConsensus() || common.AcceptedEmptyIsFinal(resp.Upstream(), method, resp.Request())
+		// Only the request's own consensus run counts: the network-wide
+		// HasConsensus would also skip the check for a request that sent
+		// the skip-consensus directive.
+		return resp == nil || e.responseRunsConsensus(resp) || common.AcceptedEmptyIsFinal(resp.Upstream(), method, resp.Request())
 	}
 	if !emptyForEmptyBlock(method) ||
 		(e != nil && e.cfg != nil && e.cfg.Retry != nil && e.cfg.Retry.EmptyResultAccept != nil) {
