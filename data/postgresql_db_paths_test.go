@@ -147,7 +147,7 @@ func TestPostgreSQLConnector_DatabasePaths(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, wild)
 
-		lock, err := c.Lock(ctx, "traced-lock", time.Second)
+		lock, err := c.Lock(ctx, "traced-lock", time.Second, 0)
 		require.NoError(t, err)
 		require.NoError(t, lock.Unlock(ctx))
 
@@ -428,7 +428,7 @@ func TestPostgreSQLConnector_SchemaAndListenerPaths(t *testing.T) {
 		// SkipSchemaSetup: the role owns nothing and must not try to run DDL.
 		c := newConnector(t, ctx, &lg, "pg-lockless", uri, "lock_items", true)
 
-		lock, err := c.Lock(ctx, "some-key", time.Second)
+		lock, err := c.Lock(ctx, "some-key", time.Second, 0)
 		require.Error(t, err, "a denied advisory lock must not read as acquired")
 		assert.Nil(t, lock)
 		assert.Contains(t, err.Error(), "failed to acquire advisory lock")

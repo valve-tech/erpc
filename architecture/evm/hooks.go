@@ -156,8 +156,9 @@ func HandleUpstreamPostForward(ctx context.Context, n common.Network, u common.U
 	}
 
 	// Check if this method should have empty results marked as errors. An
-	// upstream that is authoritative for the method answers empty truthfully.
-	shouldMarkEmpty := isMethodInMarkEmptyList(n, methodLower) && !common.UpstreamEmptyIsAuthoritative(u, methodLower, rq, rs)
+	// upstream that is authoritative for the method answers empty truthfully,
+	// and a null tx lookup's null is each upstream's answer (NullTxLookupOn).
+	shouldMarkEmpty := isMethodInMarkEmptyList(n, methodLower) && !NullTxLookupOn(n, rq) && !common.UpstreamEmptyIsAuthoritative(u, methodLower, rq, rs)
 
 	// Method-specific post-forward hooks with directive-based validation
 	switch methodLower {

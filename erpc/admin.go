@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 
@@ -203,7 +204,8 @@ func (e *ERPC) handleAddApiKey(ctx context.Context, nq *common.NormalizedRequest
 	// The record is addressed by the API key alone. That is all a caller
 	// presents, and the auth strategy has nothing else to look it up with. The
 	// user id rides inside the record body, where the strategy reads it from.
-	err = strategy.GetConnector().Set(ctx, apiKey, data.ConnectorApiKeyRangeKey, userDataBytes, nil)
+	connector := strategy.GetConnector()
+	err = connector.Set(ctx, apiKey, auth.DatabaseApiKeyRangeKey, userDataBytes, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to store API key: %w", err)
 	}
@@ -255,9 +257,12 @@ func (e *ERPC) handleListApiKeys(ctx context.Context, nq *common.NormalizedReque
 
 	limit := 50 // default
 	if limitVal, exists := params["limit"]; exists && limitVal != nil {
-		if limitFloat, ok := limitVal.(float64); ok {
-			limit = int(limitFloat)
+		// 0 rows a page never ends a pager; above 2^53 a JSON number is no exact integer and can overflow int.
+		limitFloat, ok := limitVal.(float64)
+		if !ok || limitFloat < 1 || limitFloat > 1<<53 || limitFloat != math.Trunc(limitFloat) {
+			return nil, common.NewErrInvalidRequest(fmt.Errorf("limit must be an integer from 1 to 2^53"))
 		}
+		limit = int(limitFloat)
 	}
 
 	paginationToken := ""
@@ -272,8 +277,8 @@ func (e *ERPC) handleListApiKeys(ctx context.Context, nq *common.NormalizedReque
 		return nil, fmt.Errorf("failed to find connector: %w", err)
 	}
 
-	// List from main index to get all API keys (optimized: only 1 row per API key)
-	results, nextToken, err := strategy.GetConnector().List(ctx, data.ConnectorMainIndex, limit, paginationToken)
+	connector := strategy.GetConnector()
+	results, nextToken, err := connector.List(ctx, data.ConnectorMainIndex, limit, paginationToken)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list API keys: %w", err)
 	}
@@ -289,8 +294,10 @@ func (e *ERPC) handleListApiKeys(ctx context.Context, nq *common.NormalizedReque
 		// Create API key object. The user id comes from the record body, which
 		// is where the auth strategy reads it from. The range key is a fixed
 		// address and names nobody.
+		userId, _ := userData["userId"].(string)
 		apiKey := ApiKey{
 			Key:       item.PartitionKey,
+			UserId:    userId,
 			Enabled:   true,       // Default to enabled if not specified
 			CreatedAt: time.Now(), // TODO: Add actual timestamps
 			UpdatedAt: time.Now(),
@@ -373,7 +380,7 @@ func (e *ERPC) handleUpdateApiKey(ctx context.Context, nq *common.NormalizedRequ
 	}
 	connector := strategy.GetConnector()
 
-	currentBytes, err := connector.Get(ctx, data.ConnectorMainIndex, apiKey, data.ConnectorApiKeyRangeKey, nil)
+	currentBytes, err := connector.Get(ctx, data.ConnectorMainIndex, apiKey, auth.DatabaseApiKeyRangeKey, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get current API key data: %w", err)
 	}
@@ -399,13 +406,13 @@ func (e *ERPC) handleUpdateApiKey(ctx context.Context, nq *common.NormalizedRequ
 		}
 	}
 
-	// Save updated data to the same location
+	// Save updated data to the same record
 	updatedBytes, err := json.Marshal(currentData)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal updated data: %w", err)
 	}
 
-	if err := connector.Set(ctx, apiKey, data.ConnectorApiKeyRangeKey, updatedBytes, nil); err != nil {
+	if err := connector.Set(ctx, apiKey, auth.DatabaseApiKeyRangeKey, updatedBytes, nil); err != nil {
 		return nil, fmt.Errorf("failed to update API key: %w", err)
 	}
 
@@ -469,22 +476,18 @@ func (e *ERPC) handleDeleteApiKey(ctx context.Context, nq *common.NormalizedRequ
 	// Read the record first, so the report can name the user whose access is
 	// being withdrawn, and so revoking a key that was never issued says so
 	// rather than reporting a revocation that did not happen.
-	currentBytes, err := connector.Get(ctx, data.ConnectorMainIndex, apiKey, data.ConnectorApiKeyRangeKey, nil)
+	currentBytes, err := connector.Get(ctx, data.ConnectorMainIndex, apiKey, auth.DatabaseApiKeyRangeKey, nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get current API key data: %w", err)
 	}
-
-	var currentData map[string]interface{}
-	if err := json.Unmarshal(currentBytes, &currentData); err != nil {
-		return nil, fmt.Errorf("failed to parse current data: %w", err)
+	var current struct {
+		UserId string `json:"userId"`
 	}
+	_ = json.Unmarshal(currentBytes, &current)
+	userId := current.UserId
 
-	userId, ok := currentData["userId"].(string)
-	if !ok || userId == "" {
-		return nil, fmt.Errorf("missing or invalid userId in current data")
-	}
-
-	if err := connector.Delete(ctx, apiKey, data.ConnectorApiKeyRangeKey); err != nil {
+	err = connector.Delete(ctx, apiKey, auth.DatabaseApiKeyRangeKey)
+	if err != nil {
 		return nil, fmt.Errorf("failed to delete API key: %w", err)
 	}
 

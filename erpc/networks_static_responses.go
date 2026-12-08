@@ -51,6 +51,7 @@ func (n *Network) tryServeStaticResponse(
 	resp := common.NewNormalizedResponse().
 		WithRequest(req).
 		WithJsonRpcResponse(jrr).
+		SetSource(common.SourceStatic).
 		MarkLocal()
 
 	telemetry.CounterHandle(

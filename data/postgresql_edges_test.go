@@ -163,7 +163,7 @@ func TestPostgreSQLConnector_LockRefusedBeforeTheFirstConnect(t *testing.T) {
 	lg := zerolog.New(io.Discard)
 	p := &PostgreSQLConnector{logger: &lg}
 
-	lock, err := p.Lock(context.Background(), "any-key", 5*time.Second)
+	lock, err := p.Lock(context.Background(), "any-key", 5*time.Second, 0)
 	require.Error(t, err, "a connector with no pool must never report a held lock")
 	assert.Nil(t, lock)
 	assert.ErrorIs(t, err, ErrConnectorNotReady)
@@ -185,7 +185,7 @@ func TestPostgreSQLConnector_LockAndUnlockFailurePaths(t *testing.T) {
 		proxy := newBreakProxy(t, dbAddr)
 		c := connectorBehindProxy(t, ctx, proxy, "lock_twice")
 
-		lock, err := c.Lock(ctx, "double-unlock", 5*time.Second)
+		lock, err := c.Lock(ctx, "double-unlock", 5*time.Second, 0)
 		require.NoError(t, err)
 		require.NoError(t, lock.Unlock(ctx))
 
@@ -200,7 +200,7 @@ func TestPostgreSQLConnector_LockAndUnlockFailurePaths(t *testing.T) {
 
 		// Prove the path works first, so the failure below is the database
 		// going away and not a broken fixture.
-		lock, err := c.Lock(ctx, "warmup", 5*time.Second)
+		lock, err := c.Lock(ctx, "warmup", 5*time.Second, 0)
 		require.NoError(t, err)
 		require.NoError(t, lock.Unlock(ctx))
 
@@ -208,7 +208,7 @@ func TestPostgreSQLConnector_LockAndUnlockFailurePaths(t *testing.T) {
 		proxy.Refuse(true)
 
 		waitFor(t, 60*time.Second, 200*time.Millisecond, "locking to start failing", func() bool {
-			l, lerr := c.Lock(ctx, "while-down", 5*time.Second)
+			l, lerr := c.Lock(ctx, "while-down", 5*time.Second, 0)
 			if lerr == nil {
 				_ = l.Unlock(ctx)
 				return false
@@ -216,7 +216,7 @@ func TestPostgreSQLConnector_LockAndUnlockFailurePaths(t *testing.T) {
 			return true
 		})
 
-		_, err = c.Lock(ctx, "while-down", 5*time.Second)
+		_, err = c.Lock(ctx, "while-down", 5*time.Second, 0)
 		require.Error(t, err, "a lock nobody can hold must never be reported as held")
 	})
 
@@ -224,7 +224,7 @@ func TestPostgreSQLConnector_LockAndUnlockFailurePaths(t *testing.T) {
 		proxy := newBreakProxy(t, dbAddr)
 		c := connectorBehindProxy(t, ctx, proxy, "unlock_broken")
 
-		lock, err := c.Lock(ctx, "commit-fails", 5*time.Second)
+		lock, err := c.Lock(ctx, "commit-fails", 5*time.Second, 0)
 		require.NoError(t, err)
 
 		// The database goes away while the lock is held. The commit that

@@ -39,7 +39,7 @@ func TestGrpcConnector_ReadOnlyContract(t *testing.T) {
 	})
 
 	t.Run("Lock is refused and yields no lock", func(t *testing.T) {
-		lock, err := g.Lock(ctx, "k", time.Second)
+		lock, err := g.Lock(ctx, "k", time.Second, 0)
 		require.Error(t, err)
 		assert.Nil(t, lock, "a refused Lock must not hand back a lock object")
 		assert.Contains(t, err.Error(), "read-only")

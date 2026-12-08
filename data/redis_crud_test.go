@@ -451,7 +451,7 @@ func TestRedisLock_IsNil(t *testing.T) {
 	assert.True(t, absent.IsNil(), "a nil lock pointer must report itself as nil")
 	assert.True(t, (&redisLock{}).IsNil(), "a lock with no mutex must report itself as nil")
 
-	lock, err := connector.Lock(ctx, "lock-key", 5*time.Second)
+	lock, err := connector.Lock(ctx, "lock-key", 5*time.Second, 0)
 	require.NoError(t, err)
 	assert.False(t, lock.IsNil(), "an acquired lock must not report itself as nil")
 	require.NoError(t, lock.Unlock(ctx))
