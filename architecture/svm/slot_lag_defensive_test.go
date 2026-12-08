@@ -129,7 +129,7 @@ func TestOrderByMinContextSlot_NeverDropsNonSvmOrBootstrappingUpstreams(t *testi
 		upstreamAtSlots("ahead", 2000, 2000),
 	}
 
-	got, moved := OrderByMinContextSlot(nil, ups, 1000, false)
+	got, moved := OrderByMinContextSlot(&fakeNetwork{}, ups, 1000, false)
 
 	if len(got) != 4 {
 		t.Fatalf("ordering kept %d upstreams, want all 4; a lagging upstream must be moved, not dropped", len(got))
