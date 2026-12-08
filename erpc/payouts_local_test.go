@@ -139,6 +139,14 @@ func TestLocalNullDoesNotNameTheUpstreamThatHadNoAnswer(t *testing.T) {
 			gock.New("http://lc2.localhost").Post("").Persist().
 				Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `"0x65"`) }).
 				Reply(200).JSON([]byte(`{"jsonrpc":"2.0","id":1,` + tc.answer + `}`))
+			// In 0.6.0 the missing-data case also reaches lc1, whose head is 100,
+			// before the answer is settled. Production answers that block with
+			// "header not found", so lc1 answers the same way here.
+			if tc.local {
+				gock.New("http://lc1.localhost").Post("").Persist().
+					Filter(func(r *http.Request) bool { return strings.Contains(util.SafeReadBody(r), `"0x65"`) }).
+					Reply(200).JSON([]byte(`{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"header not found"}}`))
+			}
 			network, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
 				{id: "lc1", chainID: 123, latestBlock: 100},
 				{id: "lc2", chainID: 123, latestBlock: 101},
