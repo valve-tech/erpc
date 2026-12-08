@@ -569,9 +569,14 @@ func (u *Upstream) SetNetworkConfig(cfg *common.NetworkConfig) {
 	}
 
 	// Alias, when set, names the network in metrics; otherwise NetworkLabel
-	// falls back to the network id stored above.
+	// falls back to the network id stored above. A label left as "n/a" or
+	// empty (fork: an unlabelled network must not stay "n/a") takes the id.
 	if cfg.Alias != "" {
 		u.networkLabel.Store(cfg.Alias)
+	} else {
+		if lbl, ok := u.networkLabel.Load().(string); !ok || lbl == "" || lbl == "n/a" {
+			u.networkLabel.Store(nid)
+		}
 	}
 }
 
