@@ -194,3 +194,26 @@ func TestAdmin_UpdateRefusesARecordWithNoUser(t *testing.T) {
 	require.Error(t, err, "a record with no user must not be written back")
 	require.Contains(t, err.Error(), "missing or invalid userId in current data")
 }
+
+// TestAdmin_RevokeDeletesARecordWithNoUser keeps an orphan record deletable. A
+// record whose body names no user cannot authenticate anybody, but it must
+// still be revocable, so the operator can remove it. The revoke reports success
+// and the record is gone afterwards.
+func TestAdmin_RevokeDeletesARecordWithNoUser(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	e := startAdminErpc(t, ctx, apiKeyProjectOnRedis(t))
+
+	strategy, err := e.findDatabaseStrategyById("prod", "keys")
+	require.NoError(t, err)
+	connector := strategy.GetConnector()
+
+	require.NoError(t, connector.Set(ctx, "key-orphan", data.ConnectorApiKeyRangeKey, []byte(`{"enabled":true}`), nil))
+
+	adminResult(t, e, "erpc_deleteApiKey",
+		`[{"projectId":"prod","connectorId":"keys","apiKey":"key-orphan"}]`)
+
+	_, err = connector.Get(ctx, data.ConnectorMainIndex, "key-orphan", data.ConnectorApiKeyRangeKey, nil)
+	require.Error(t, err, "a revoked orphan record must be gone from the store")
+}
