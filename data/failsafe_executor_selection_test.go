@@ -242,12 +242,12 @@ func TestFailsafeConnector_DelegatesSharedStateOperations(t *testing.T) {
 	defer cancel()
 
 	t.Run("the first lock is granted and the second is refused", func(t *testing.T) {
-		lock, err := fc.Lock(ctx, "counter/evm:1/latest", 2*time.Second)
+		lock, err := fc.Lock(ctx, "counter/evm:1/latest", 2*time.Second, 0)
 		require.NoError(t, err)
 		require.NotNil(t, lock)
 		require.False(t, lock.IsNil(), "a granted lock must not be the nil sentinel")
 
-		_, err = fc.Lock(ctx, "counter/evm:1/latest", 2*time.Second)
+		_, err = fc.Lock(ctx, "counter/evm:1/latest", 2*time.Second, 0)
 		require.Error(t, err, "a second holder must be refused or the counter can be double-written")
 
 		require.NoError(t, lock.Unlock(ctx))

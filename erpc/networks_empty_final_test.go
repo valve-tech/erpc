@@ -85,6 +85,11 @@ type emptyFinalCase struct {
 	// primaryDelay and primary2Delay delay primary-1's and primary-2's
 	// answers to the method.
 	primaryDelay, primary2Delay time.Duration
+	// consensus sets the failsafe's consensus policy when non-nil.
+	consensus *common.ConsensusPolicyConfig
+	// skipConsensus sends the X-ERPC-Skip-Consensus header with the request,
+	// so the request does not run consensus even when consensus is configured.
+	skipConsensus bool
 }
 
 type emptyFinalResult struct {
@@ -128,7 +133,8 @@ func runEmptyFinalCase(t *testing.T, c emptyFinalCase) emptyFinalResult {
 				EmptyResultDelay:  common.Duration(5 * time.Millisecond),
 				EmptyResultAccept: acceptList,
 			},
-			Hedge: c.hedge,
+			Hedge:     c.hedge,
+			Consensus: c.consensus,
 		}},
 		mocks: func() {
 			if c.primary1Mocks != nil {
@@ -211,6 +217,11 @@ func runEmptyFinalCase(t *testing.T, c emptyFinalCase) emptyFinalResult {
 	)))
 	req.SetNetwork(network)
 	req.ApplyDirectiveDefaults(network.cfg.DirectiveDefaults)
+	if c.skipConsensus {
+		headers := http.Header{}
+		headers.Set("X-ERPC-Skip-Consensus", "true")
+		applyRequestDirectives(&PreparedProject{Config: &common.ProjectConfig{Id: "test"}}, network, req, headers, nil)
+	}
 	resp, err := network.Forward(ctx, req)
 	if resp != nil {
 		t.Cleanup(resp.Release)
@@ -622,4 +633,39 @@ func TestEmptyFinal_HedgeKeepsAnAuthoritativeEmpty(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.Equal(t, "[]", resultString(t, r.resp))
 	assert.Equal(t, "primary-1", r.resp.UpstreamId())
+}
+
+// A request that sends the skip-consensus directive does not run consensus,
+// so the head check still applies even though the network configures
+// consensus. primary-1 is at 1000 and the block is 1001, so its empty answer
+// is not final and the request escapes to a fallback.
+func TestEmptyFinal_SkipConsensusDirectiveKeepsTheHeadCheck(t *testing.T) {
+	r := runEmptyFinalCase(t, emptyFinalCase{
+		method: "eth_getLogs", params: logsAt1001, marker: logAddress,
+		primaryBody: emptyLogs, fallbackBody: oneLog, defaultAccept: true,
+		primaryLatest: "0x3e8", primary2Latest: "0x3ea", primary2Body: unavailable,
+		consensus:     &common.ConsensusPolicyConfig{MaxParticipants: 2, AgreementThreshold: 2},
+		skipConsensus: true,
+	})
+	require.NoError(t, r.err)
+	assert.Contains(t, resultString(t, r.resp), `"logIndex"`)
+	assert.Contains(t, []string{"fallback-1", "fallback-2"}, r.resp.UpstreamId())
+	assert.Equal(t, float64(1), r.escapes)
+}
+
+// A request that runs consensus keeps its agreed empty answer: both
+// participants answer [] for block 1001 and no fallback escape happens.
+// A participant below the block errors before it answers (block
+// unavailable), so this fixture uses heads at 1002 and does not reach the
+// bypass for a lagging participant.
+func TestEmptyFinal_ConsensusRoundKeepsItsAgreedEmpty(t *testing.T) {
+	r := runEmptyFinalCase(t, emptyFinalCase{
+		method: "eth_getLogs", params: logsAt1001, marker: logAddress,
+		primaryBody: emptyLogs, fallbackBody: oneLog, defaultAccept: true,
+		primaryLatest: "0x3ea", primary2Latest: "0x3ea", primary2Body: emptyLogs,
+		consensus: &common.ConsensusPolicyConfig{MaxParticipants: 2, AgreementThreshold: 2},
+	})
+	require.NoError(t, r.err)
+	assert.Equal(t, "[]", resultString(t, r.resp))
+	assert.Equal(t, float64(0), r.escapes)
 }

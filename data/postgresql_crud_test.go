@@ -65,12 +65,11 @@ func startPostgresConnector(t *testing.T, table string) (context.Context, *Postg
 	return ctx, connector
 }
 
-// offsetToken builds the pagination token shape List parses: base64 of
-// {"offset":N}. Tests use it to reach a later page directly, because List
-// itself never hands one out (see the pinned defect below).
-func offsetToken(t *testing.T, offset int) string {
+// keysetToken builds the pagination token List parses from the last row of a
+// page: base64 of {"pk":..., "rk":...}.
+func keysetToken(t *testing.T, last KeyValuePair) string {
 	t.Helper()
-	raw, err := json.Marshal(map[string]int{"offset": offset})
+	raw, err := json.Marshal(map[string]string{"pk": last.PartitionKey, "rk": last.RangeKey})
 	require.NoError(t, err)
 	return base64.StdEncoding.EncodeToString(raw)
 }
@@ -223,9 +222,9 @@ func TestPostgreSQLConnector_CRUD(t *testing.T) {
 			assert.NotEmpty(t, kv.Value, "each listed row must carry its stored value")
 		}
 
-		// Rows are ordered by (partition_key, range_key), so an explicit offset
-		// token reaches a later page and returns different rows.
-		second, _, err := connector.List(ctx, ConnectorMainIndex, 7, offsetToken(t, 7))
+		// Rows are ordered by (partition_key, range_key), so a token built from
+		// the last row of the first page reaches the next page and returns different rows.
+		second, _, err := connector.List(ctx, ConnectorMainIndex, 7, keysetToken(t, results[len(results)-1]))
 		require.NoError(t, err)
 		require.Len(t, second, 7)
 		assert.NotEqual(t, results[0].PartitionKey, second[0].PartitionKey,

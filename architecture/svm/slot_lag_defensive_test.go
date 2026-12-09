@@ -114,27 +114,35 @@ func TestReferenceFinalizedSlot_TracksTheRunnerUpWhateverTheOrder(t *testing.T) 
 	}
 }
 
-// minContextSlot filtering must apply the same defensive rules: a non-SVM
+// OrderByMinContextSlot must apply the same defensive rules: a non-SVM
 // upstream is not judged by an SVM slot, and a bootstrapping one is not
-// excluded before it has reported anything.
-func TestFilterByMinContextSlot_NeverDropsNonSvmOrBootstrappingUpstreams(t *testing.T) {
+// moved before it has reported anything. An upstream that is known to trail
+// is moved to the end, never dropped, so it is tried last.
+func TestOrderByMinContextSlot_NeverDropsNonSvmOrBootstrappingUpstreams(t *testing.T) {
 	other := nonSvmUpstream(t, "evm-1")
 	booting := upstreamWithNoPoller("booting")
+	behind := upstreamAtSlots("behind", 500, 500)
 	ups := []common.Upstream{
 		other,
 		booting,
-		upstreamAtSlots("behind", 500, 500),
+		behind,
 		upstreamAtSlots("ahead", 2000, 2000),
 	}
 
-	got := FilterByMinContextSlot(ups, 1000, false)
+	got, moved := OrderByMinContextSlot(&fakeNetwork{}, ups, 1000, false)
 
-	if len(got) != 3 {
-		t.Fatalf("filter kept %d upstreams, want 3 (both defensive cases plus the ahead node)", len(got))
+	if len(got) != 4 {
+		t.Fatalf("ordering kept %d upstreams, want all 4; a lagging upstream must be moved, not dropped", len(got))
 	}
-	for _, u := range got {
-		if su, ok := u.(*slotLagUpstream); ok && su.id == "behind" {
-			t.Fatal("an upstream known to be behind minContextSlot was still forwarded to")
+	if moved != 1 {
+		t.Fatalf("moved %d upstreams, want 1 (only the one known to trail)", moved)
+	}
+	if got[len(got)-1] != behind {
+		t.Fatal("an upstream known to be behind minContextSlot was not moved to the end")
+	}
+	for _, u := range got[:len(got)-1] {
+		if u == behind {
+			t.Fatal("an upstream known to be behind minContextSlot was tried before the others")
 		}
 	}
 }

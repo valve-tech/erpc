@@ -171,7 +171,7 @@ Authenticate fast paths (in evaluation order):
   "rateLimitBudget": "budget-id (optional)"
 }
 ```
-`enabled: false` → `ErrAuthUnauthorized` + 5-second negative-cache entry. Missing `userId` → auth error. Missing `enabled` → treated as `true`.
+Each record sits at partition key = API key, range key `*` (`auth.DatabaseApiKeyRangeKey`): one record per key. `enabled: false` → `ErrAuthUnauthorized` + 5-second negative-cache entry. Missing `userId` → auth error. Missing `enabled` → treated as `true`.
 
 **Where the record lives:** partition key = the API key, range key = the literal `*` (`data.ConnectorApiKeyRangeKey`). A caller presents an API key and nothing else, so that is the only address the lookup can name. The user the key belongs to is payload, not address — it lives in `userId` inside the record. Seed a store by hand at that address. <SourceLink file="data/connector.go" lines="17-33" />
 

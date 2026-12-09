@@ -175,7 +175,7 @@ database:
 	require.Equal(t, "tenant-a", ss.ClusterKey)
 	require.Equal(t, "memory", ss.Connector.Id, "an unnamed connector is named after its driver")
 	require.Equal(t, Duration(3*time.Second), ss.FallbackTimeout)
-	require.Equal(t, Duration(4*time.Second), ss.LockTtl)
+	require.Equal(t, Duration(7*time.Second), ss.LockTtl)
 	require.Equal(t, Duration(100*time.Millisecond), ss.LockMaxWait)
 	require.Equal(t, Duration(50*time.Millisecond), ss.UpdateMaxWait)
 
