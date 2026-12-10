@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -61,16 +62,17 @@ func upstreamPostForward_eth_sendRawTransaction(
 
 	lg := n.Logger().With().Str("hook", "eth_sendRawTransaction").Logger()
 
+	// A success is only a success when the upstream names the hash of the bytes
+	// we sent. This runs even when idempotent broadcast is disabled: the check
+	// guards the answer, not the retry.
+	if re == nil {
+		return verifySuccessfulSendHash(ctx, rq, rs)
+	}
+
 	// Check if idempotent transaction broadcast is disabled
 	if isIdempotentBroadcastDisabled(n) {
 		span.SetAttributes(attribute.Bool("idempotent_broadcast_disabled", true))
 		lg.Debug().Msg("idempotent transaction broadcast is disabled, skipping")
-		return rs, re
-	}
-
-	// If there's no error, no special handling needed
-	if re == nil {
-		lg.Debug().Msg("no error from upstream, returning success as-is")
 		return rs, re
 	}
 
@@ -129,6 +131,61 @@ func upstreamPostForward_eth_sendRawTransaction(
 		lg.Debug().Str("reason", string(reason)).Msg("unknown nonce exception reason, returning original error")
 		return rs, re
 	}
+}
+
+// verifySuccessfulSendHash returns the upstream reply when its result is the hash of
+// the signed bytes in rq. A request whose bytes cannot be decoded passes through
+// unchanged, as before. Any other result (wrong, non-string, null, or missing)
+// becomes an error that is not retryable toward the network, so the executor does
+// not send the same bytes to another upstream.
+func verifySuccessfulSendHash(ctx context.Context, rq *common.NormalizedRequest, rs *common.NormalizedResponse) (*common.NormalizedResponse, error) {
+	ctx, span := common.StartDetailSpan(ctx, "verifySuccessfulSendHash")
+	defer span.End()
+
+	expectedHash, err := extractTxHashFromSendRawTransaction(ctx, rq)
+	if err != nil {
+		span.SetAttributes(attribute.Bool("undecodable_request", true))
+		return rs, nil
+	}
+
+	if upstreamResultIsHash(rs, expectedHash) {
+		return rs, nil
+	}
+
+	span.SetAttributes(attribute.Bool("success_hash_mismatch", true))
+	return nil, createSendResultMismatchError()
+}
+
+// upstreamResultIsHash reports whether the reply's result is a JSON string equal,
+// ignoring case, to expectedHash. A missing, null, or non-string result is not a match.
+func upstreamResultIsHash(rs *common.NormalizedResponse, expectedHash string) bool {
+	if rs == nil {
+		return false
+	}
+	jrr, err := rs.JsonRpcResponse()
+	if err != nil || jrr == nil {
+		return false
+	}
+	var returnedHash string
+	if err := json.Unmarshal(jrr.GetResultBytes(), &returnedHash); err != nil {
+		return false
+	}
+	return strings.EqualFold(returnedHash, expectedHash)
+}
+
+// createSendResultMismatchError reports an upstream whose success result is not the
+// hash of the signed bytes. The message names no hash: neither the returned value
+// nor the computed one leaves the server through this error.
+func createSendResultMismatchError() error {
+	return common.NewErrEndpointClientSideException(
+		common.NewErrJsonRpcExceptionInternal(
+			int(common.JsonRpcErrorServerSideException),
+			common.JsonRpcErrorServerSideException,
+			"upstream returned a result that is not the hash of the signed transaction",
+			nil,
+			nil,
+		),
+	).WithRetryableTowardNetwork(false)
 }
 
 // extractTxHashFromSendRawTransaction extracts the transaction hash from the request
