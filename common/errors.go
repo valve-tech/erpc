@@ -3545,3 +3545,13 @@ var NewErrPendingVariantLimitExceeded = func(max int) error {
 func (e *ErrSubscriptionLimitExceeded) ErrorStatusCode() int {
 	return http.StatusTooManyRequests
 }
+
+// ErrCodeSendResultMismatch marks an upstream's success reply to a raw transaction
+// broadcast whose result is not the hash of the bytes sent. The send may still have
+// reached the network, so consumers treat it as an unconfirmed send, not as a verdict.
+const ErrCodeSendResultMismatch ErrorCode = "ErrSendResultMismatch"
+
+// IsSendResultMismatch reports whether err carries ErrCodeSendResultMismatch in its chain.
+func IsSendResultMismatch(err error) bool {
+	return HasErrorCode(err, ErrCodeSendResultMismatch)
+}

@@ -182,15 +182,15 @@ func upstreamResultIsHash(rs *common.NormalizedResponse, expectedHash string) bo
 // hash of the signed bytes. The message names no hash: neither the returned value
 // nor the computed one leaves the server through this error.
 func createSendResultMismatchError() error {
-	return common.NewErrEndpointClientSideException(
-		common.NewErrJsonRpcExceptionInternal(
-			int(common.JsonRpcErrorServerSideException),
-			common.JsonRpcErrorServerSideException,
-			"upstream returned a result that is not the hash of the signed transaction",
-			nil,
-			nil,
-		),
-	).WithRetryableTowardNetwork(false)
+	inner := common.NewErrJsonRpcExceptionInternal(
+		int(common.JsonRpcErrorServerSideException),
+		common.JsonRpcErrorServerSideException,
+		"upstream returned a result that is not the hash of the signed transaction",
+		nil,
+		nil,
+	)
+	inner.Code = common.ErrCodeSendResultMismatch
+	return common.NewErrEndpointClientSideException(inner).WithRetryableTowardNetwork(false)
 }
 
 // extractTxHashFromSendRawTransaction extracts the transaction hash from the request
@@ -370,6 +370,7 @@ func networkPostForward_eth_sendRawTransaction(
 		common.ErrCodeUpstreamsExhausted,
 		common.ErrCodeFailsafeRetryExceeded,
 		common.ErrCodeFailsafeTimeoutExceeded,
+		common.ErrCodeSendResultMismatch,
 	) {
 		lg.Debug().Str("errorCode", string(common.ErrorFingerprint(re))).Msg("error is not exhausted-class, skipping verification")
 		return nr, re
@@ -474,6 +475,7 @@ func unconfirmedSendError(originalErr error, txHash string) error {
 		common.ErrCodeFailsafeTimeoutExceeded,
 		common.ErrCodeEndpointRequestTimeout,
 		common.ErrCodeEndpointTransportFailure,
+		common.ErrCodeSendResultMismatch,
 	) {
 		return originalErr
 	}

@@ -810,6 +810,11 @@ func (e *networkExecutor) runHedge(
 			}
 		}
 		if err != nil {
+			// A reply that names the wrong hash leaves the send unconfirmed, not
+			// refused: an outstanding leg may still accept the same bytes.
+			if common.IsSendResultMismatch(err) {
+				return false
+			}
 			// No sibling can select an upstream any more: end the race now
 			// instead of waiting for the remaining hedge timers.
 			if req != nil && req.AllUpstreamsFailedPermanently() {
