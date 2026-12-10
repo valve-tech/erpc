@@ -80,7 +80,7 @@ func upstreamPostForward_eth_sendRawTransaction(
 
 	// Check if the error is a duplicate nonce error
 	if !common.HasErrorCode(re, common.ErrCodeEndpointNonceException) {
-		lg.Debug().Str("errorCode", string(common.ErrorCode(re.Error()))).Msg("error is not a nonce exception, returning original error")
+		lg.Debug().Msg("error is not a nonce exception, returning original error")
 		return rs, re
 	}
 
@@ -104,8 +104,8 @@ func upstreamPostForward_eth_sendRawTransaction(
 	// Parse the transaction from request to get the txHash
 	txHash, err := extractTxHashFromSendRawTransaction(ctx, rq)
 	if err != nil {
-		span.SetAttributes(attribute.String("parse_error", err.Error()))
-		lg.Debug().Err(err).Msg("failed to extract txHash from request, returning original error")
+		span.SetAttributes(attribute.String("parse_error", "decode_failed"))
+		lg.Debug().Msg("failed to extract txHash from request, returning original error")
 		return rs, re
 	}
 
@@ -389,8 +389,8 @@ func networkPostForward_eth_sendRawTransaction(
 	// Extract the tx hash from the request (deterministic from signed bytes).
 	txHash, err := extractTxHashFromSendRawTransaction(ctx, nq)
 	if err != nil {
-		span.SetAttributes(attribute.String("parse_error", err.Error()))
-		lg.Debug().Err(err).Msg("failed to extract txHash for verification, returning original error")
+		span.SetAttributes(attribute.String("parse_error", "decode_failed"))
+		lg.Debug().Msg("failed to extract txHash for verification, returning original error")
 		return nr, re
 	}
 	span.SetAttributes(attribute.String("tx_hash", txHash))
