@@ -76,7 +76,7 @@ func upstreamPostForward_eth_sendRawTransaction(
 		return rs, re
 	}
 
-	lg.Debug().Err(re).Msg("received error from upstream, checking for idempotency handling")
+	lg.Debug().Msg("received error from upstream, checking for idempotency handling")
 
 	// Check if the error is a duplicate nonce error
 	if !common.HasErrorCode(re, common.ErrCodeEndpointNonceException) {
@@ -109,14 +109,14 @@ func upstreamPostForward_eth_sendRawTransaction(
 		return rs, re
 	}
 
-	lg.Debug().Str("txHash", txHash).Msg("extracted txHash from raw transaction")
+	lg.Debug().Msg("extracted txHash from raw transaction")
 	span.SetAttributes(attribute.String("tx_hash", txHash))
 
 	switch reason {
 	case common.NonceExceptionReasonAlreadyKnown:
 		// For "already known" errors, we can safely return success with the txHash
 		// because the same transaction is already in the mempool or has been processed
-		lg.Info().Str("txHash", txHash).Msg("converting 'already known' error to idempotent success")
+		lg.Info().Msg("converting 'already known' error to idempotent success")
 		return createSyntheticSuccessResponse(ctx, rq, txHash)
 
 	case common.NonceExceptionReasonNonceTooLow:
@@ -124,7 +124,7 @@ func upstreamPostForward_eth_sendRawTransaction(
 		// to distinguish between:
 		// - Same transaction already mined (idempotent success)
 		// - Different transaction with same nonce (error)
-		lg.Debug().Str("txHash", txHash).Msg("verifying 'nonce too low' error by checking on-chain")
+		lg.Debug().Msg("verifying 'nonce too low' error by checking on-chain")
 		return verifyAndHandleNonceTooLow(ctx, u, rq, txHash, re, &lg)
 
 	default:
@@ -275,7 +275,7 @@ func verifyAndHandleNonceTooLow(
 	// Use a new random ID since this is an internal verification request
 	getTxReq := buildGetTransactionByHashRequest(txHash)
 
-	lg.Debug().Str("txHash", txHash).Str("upstream", u.Id()).Msg("sending eth_getTransactionByHash to verify tx exists")
+	lg.Debug().Str("upstream", u.Id()).Msg("sending eth_getTransactionByHash to verify tx exists")
 
 	// Forward the request to the same upstream
 	resp, err := u.Forward(ctx, getTxReq, true, false)
@@ -283,30 +283,30 @@ func verifyAndHandleNonceTooLow(
 		defer resp.Release()
 	}
 	if err != nil {
-		span.SetAttributes(attribute.String("forward_error", err.Error()))
-		lg.Debug().Err(err).Str("txHash", txHash).Msg("failed to verify tx on-chain, returning original error")
+		span.SetAttributes(attribute.String("forward_error", "forward_failed"))
+		lg.Debug().Msg("failed to verify tx on-chain, returning original error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
 	// Check if the transaction was found
 	if resp == nil || resp.IsResultEmptyish() {
 		span.SetAttributes(attribute.Bool("tx_found", false))
-		lg.Debug().Str("txHash", txHash).Msg("tx NOT found on-chain - different tx with same nonce, returning error")
+		lg.Debug().Msg("tx NOT found on-chain - different tx with same nonce, returning error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
 	// Transaction found - verify it's the same transaction
 	jrr, err := resp.JsonRpcResponse()
 	if err != nil {
-		span.SetAttributes(attribute.String("parse_response_error", err.Error()))
-		lg.Debug().Err(err).Str("txHash", txHash).Msg("failed to parse verification response, returning original error")
+		span.SetAttributes(attribute.String("parse_response_error", "parse_failed"))
+		lg.Debug().Msg("failed to parse verification response, returning original error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
 	// Parse the transaction response to verify it matches
 	if jrr == nil || jrr.Error != nil {
 		span.SetAttributes(attribute.Bool("response_has_error", true))
-		lg.Debug().Str("txHash", txHash).Msg("verification response has error, returning original error")
+		lg.Debug().Msg("verification response has error, returning original error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
@@ -318,7 +318,7 @@ func verifyAndHandleNonceTooLow(
 	// The transaction exists on-chain with the same hash, so this is idempotent
 	span.SetAttributes(attribute.Bool("tx_found", true))
 	span.SetAttributes(attribute.Bool("idempotent_success", true))
-	lg.Info().Str("txHash", txHash).Msg("tx FOUND on-chain - converting 'nonce too low' to idempotent success")
+	lg.Info().Msg("tx FOUND on-chain - converting 'nonce too low' to idempotent success")
 
 	return createSyntheticSuccessResponse(ctx, rq, txHash)
 }
@@ -419,7 +419,7 @@ func networkPostForward_eth_sendRawTransaction(
 		defer verifyResp.Release()
 	}
 	if verifyErr != nil {
-		span.SetAttributes(attribute.String("verify_error", verifyErr.Error()))
+		span.SetAttributes(attribute.String("verify_error", "probe_failed"))
 		lg.Debug().Msg("network verification failed, send unconfirmed")
 		return nr, unconfirmedSendError(re, txHash)
 	}
@@ -442,7 +442,7 @@ func networkPostForward_eth_sendRawTransaction(
 	// mislead the caller into believing a tx landed when it did not.
 	returnedHash, peekErr := jrr.PeekStringByPath(verifyCtx, "hash")
 	if peekErr != nil {
-		span.SetAttributes(attribute.String("verify_peek_error", peekErr.Error()))
+		span.SetAttributes(attribute.String("verify_peek_error", "peek_failed"))
 		lg.Debug().Msg("could not extract hash field from verification response, send unconfirmed")
 		return nr, unconfirmedSendError(re, txHash)
 	}
@@ -455,7 +455,7 @@ func networkPostForward_eth_sendRawTransaction(
 	// Tx is present and matches. The broadcast effectively succeeded — return a synthetic success.
 	span.SetAttributes(attribute.Bool("tx_found", true))
 	span.SetAttributes(attribute.Bool("synthetic_success", true))
-	lg.Info().Str("txHash", txHash).Msg("exhausted error overridden: tx found in network, returning synthetic success")
+	lg.Info().Msg("exhausted error overridden: tx found in network, returning synthetic success")
 	resp, err := createSyntheticSuccessResponse(ctx, nq, txHash)
 	return resp.MarkLocal(), err
 }
