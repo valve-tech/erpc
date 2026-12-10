@@ -153,6 +153,11 @@ func verifySuccessfulSendHash(ctx context.Context, rq *common.NormalizedRequest,
 	}
 
 	span.SetAttributes(attribute.Bool("success_hash_mismatch", true))
+	// The upstream Forward stores its reply as the request's last valid response
+	// before this check runs. Mark the reply and drop it from that slot, so the
+	// executor cannot return it as a success after this error.
+	rs.MarkIntegrityRejected()
+	rq.ClearLastValidResponseIf(rs)
 	return nil, createSendResultMismatchError()
 }
 

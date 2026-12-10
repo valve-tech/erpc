@@ -129,3 +129,22 @@ func TestUpstreamPostForward_SuccessResultMustBeSentHash(t *testing.T) {
 		}
 	})
 }
+
+// The upstream stores its reply as the request's last valid response before the
+// hash check runs. A rejected reply must leave that slot, or the executor returns
+// it as success after the check has refused it.
+func TestUpstreamPostForward_SuccessMismatchLeavesNoLastValidResponse(t *testing.T) {
+	ctx := context.Background()
+	rq := makeSendRawTxRequest(t)
+	rs := sendResultResponse(`"0x` + strings.Repeat("ef", 32) + `"`)
+	rq.SetLastValidResponse(ctx, rs)
+	require.Same(t, rs, rq.LastValidResponse(), "precondition: the reply is the last valid response")
+
+	resp, err := upstreamPostForward_eth_sendRawTransaction(
+		ctx, sendRawTxNetwork(nil), newForwardingUpstream(1), rq, rs, nil)
+
+	require.Error(t, err)
+	assert.Nil(t, resp)
+	assert.Nil(t, rq.LastValidResponse(), "a rejected reply must not remain the last valid response")
+	assert.True(t, rs.IsIntegrityRejected(), "the rejected reply must be marked")
+}
