@@ -148,3 +148,11 @@ func TestUpstreamPostForward_SuccessMismatchLeavesNoLastValidResponse(t *testing
 	assert.Nil(t, rq.LastValidResponse(), "a rejected reply must not remain the last valid response")
 	assert.True(t, rs.IsIntegrityRejected(), "the rejected reply must be marked")
 }
+
+// A mismatched send must never be retried toward the network: the executor and the
+// sweep both stop on an error that is not retryable toward the network.
+func TestSendResultMismatchIsNotRetryableTowardNetwork(t *testing.T) {
+	err := createSendResultMismatchError()
+	assert.True(t, common.IsSendResultMismatch(err), "the mismatch error must carry its own code")
+	assert.False(t, common.IsRetryableTowardNetwork(err), "a mismatched send must not be retried toward the network")
+}
