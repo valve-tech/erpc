@@ -650,6 +650,11 @@ func classifyAndHashResponse(r *execResult, ctx context.Context, config *config)
 // exceptions are consensus-valid errors. Only true infrastructure issues
 // (like timeouts, network/server failures) are infrastructure errors.
 func errorResponseType(err error) ResponseType {
+	// A raw-transaction reply that names the wrong hash is an unconfirmed send, not
+	// a verdict: an honest participant's acceptance must still be able to win.
+	if common.IsSendResultMismatch(err) {
+		return ResponseTypeInfrastructureError
+	}
 	if isConsensusValidError(err) || isAgreedUponError(err) {
 		return ResponseTypeConsensusError
 	}

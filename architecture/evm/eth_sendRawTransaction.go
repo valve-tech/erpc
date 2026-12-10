@@ -3,6 +3,7 @@ package evm
 import (
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -61,6 +62,13 @@ func upstreamPostForward_eth_sendRawTransaction(
 
 	lg := n.Logger().With().Str("hook", "eth_sendRawTransaction").Logger()
 
+	// A success is only a success when the upstream names the hash of the bytes
+	// we sent. This runs even when idempotent broadcast is disabled: the check
+	// guards the answer, not the retry.
+	if re == nil {
+		return verifySuccessfulSendHash(ctx, rq, rs)
+	}
+
 	// Check if idempotent transaction broadcast is disabled
 	if isIdempotentBroadcastDisabled(n) {
 		span.SetAttributes(attribute.Bool("idempotent_broadcast_disabled", true))
@@ -68,17 +76,11 @@ func upstreamPostForward_eth_sendRawTransaction(
 		return rs, re
 	}
 
-	// If there's no error, no special handling needed
-	if re == nil {
-		lg.Debug().Msg("no error from upstream, returning success as-is")
-		return rs, re
-	}
-
-	lg.Debug().Err(re).Msg("received error from upstream, checking for idempotency handling")
+	lg.Debug().Msg("received error from upstream, checking for idempotency handling")
 
 	// Check if the error is a duplicate nonce error
 	if !common.HasErrorCode(re, common.ErrCodeEndpointNonceException) {
-		lg.Debug().Str("errorCode", string(common.ErrorCode(re.Error()))).Msg("error is not a nonce exception, returning original error")
+		lg.Debug().Msg("error is not a nonce exception, returning original error")
 		return rs, re
 	}
 
@@ -102,19 +104,19 @@ func upstreamPostForward_eth_sendRawTransaction(
 	// Parse the transaction from request to get the txHash
 	txHash, err := extractTxHashFromSendRawTransaction(ctx, rq)
 	if err != nil {
-		span.SetAttributes(attribute.String("parse_error", err.Error()))
-		lg.Debug().Err(err).Msg("failed to extract txHash from request, returning original error")
+		span.SetAttributes(attribute.String("parse_error", "decode_failed"))
+		lg.Debug().Msg("failed to extract txHash from request, returning original error")
 		return rs, re
 	}
 
-	lg.Debug().Str("txHash", txHash).Msg("extracted txHash from raw transaction")
+	lg.Debug().Msg("extracted txHash from raw transaction")
 	span.SetAttributes(attribute.String("tx_hash", txHash))
 
 	switch reason {
 	case common.NonceExceptionReasonAlreadyKnown:
 		// For "already known" errors, we can safely return success with the txHash
 		// because the same transaction is already in the mempool or has been processed
-		lg.Info().Str("txHash", txHash).Msg("converting 'already known' error to idempotent success")
+		lg.Info().Msg("converting 'already known' error to idempotent success")
 		return createSyntheticSuccessResponse(ctx, rq, txHash)
 
 	case common.NonceExceptionReasonNonceTooLow:
@@ -122,13 +124,73 @@ func upstreamPostForward_eth_sendRawTransaction(
 		// to distinguish between:
 		// - Same transaction already mined (idempotent success)
 		// - Different transaction with same nonce (error)
-		lg.Debug().Str("txHash", txHash).Msg("verifying 'nonce too low' error by checking on-chain")
+		lg.Debug().Msg("verifying 'nonce too low' error by checking on-chain")
 		return verifyAndHandleNonceTooLow(ctx, u, rq, txHash, re, &lg)
 
 	default:
 		lg.Debug().Str("reason", string(reason)).Msg("unknown nonce exception reason, returning original error")
 		return rs, re
 	}
+}
+
+// verifySuccessfulSendHash returns the upstream reply when its result is the hash of
+// the signed bytes in rq. A request whose bytes cannot be decoded passes through
+// unchanged, as before. Any other result (wrong, non-string, null, or missing)
+// becomes an error that is not retryable toward the network, so the executor does
+// not send the same bytes to another upstream.
+func verifySuccessfulSendHash(ctx context.Context, rq *common.NormalizedRequest, rs *common.NormalizedResponse) (*common.NormalizedResponse, error) {
+	ctx, span := common.StartDetailSpan(ctx, "verifySuccessfulSendHash")
+	defer span.End()
+
+	expectedHash, err := extractTxHashFromSendRawTransaction(ctx, rq)
+	if err != nil {
+		span.SetAttributes(attribute.Bool("undecodable_request", true))
+		return rs, nil
+	}
+
+	if upstreamResultIsHash(rs, expectedHash) {
+		return rs, nil
+	}
+
+	span.SetAttributes(attribute.Bool("success_hash_mismatch", true))
+	// The upstream Forward stores its reply as the request's last valid response
+	// before this check runs. Mark the reply and drop it from that slot, so the
+	// executor cannot return it as a success after this error.
+	rs.MarkIntegrityRejected()
+	rq.ClearLastValidResponseIf(rs)
+	return nil, createSendResultMismatchError()
+}
+
+// upstreamResultIsHash reports whether the reply's result is a JSON string equal,
+// ignoring case, to expectedHash. A missing, null, or non-string result is not a match.
+func upstreamResultIsHash(rs *common.NormalizedResponse, expectedHash string) bool {
+	if rs == nil {
+		return false
+	}
+	jrr, err := rs.JsonRpcResponse()
+	if err != nil || jrr == nil {
+		return false
+	}
+	var returnedHash string
+	if err := json.Unmarshal(jrr.GetResultBytes(), &returnedHash); err != nil {
+		return false
+	}
+	return strings.EqualFold(returnedHash, expectedHash)
+}
+
+// createSendResultMismatchError reports an upstream whose success result is not the
+// hash of the signed bytes. The message names no hash: neither the returned value
+// nor the computed one leaves the server through this error.
+func createSendResultMismatchError() error {
+	inner := common.NewErrJsonRpcExceptionInternal(
+		int(common.JsonRpcErrorServerSideException),
+		common.JsonRpcErrorServerSideException,
+		"upstream returned a result that is not the hash of the signed transaction",
+		nil,
+		nil,
+	)
+	inner.Code = common.ErrCodeSendResultMismatch
+	return common.NewErrEndpointClientSideException(inner).WithRetryableTowardNetwork(false)
 }
 
 // extractTxHashFromSendRawTransaction extracts the transaction hash from the request
@@ -213,7 +275,7 @@ func verifyAndHandleNonceTooLow(
 	// Use a new random ID since this is an internal verification request
 	getTxReq := buildGetTransactionByHashRequest(txHash)
 
-	lg.Debug().Str("txHash", txHash).Str("upstream", u.Id()).Msg("sending eth_getTransactionByHash to verify tx exists")
+	lg.Debug().Str("upstream", u.Id()).Msg("sending eth_getTransactionByHash to verify tx exists")
 
 	// Forward the request to the same upstream
 	resp, err := u.Forward(ctx, getTxReq, true, false)
@@ -221,30 +283,30 @@ func verifyAndHandleNonceTooLow(
 		defer resp.Release()
 	}
 	if err != nil {
-		span.SetAttributes(attribute.String("forward_error", err.Error()))
-		lg.Debug().Err(err).Str("txHash", txHash).Msg("failed to verify tx on-chain, returning original error")
+		span.SetAttributes(attribute.String("forward_error", "forward_failed"))
+		lg.Debug().Msg("failed to verify tx on-chain, returning original error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
 	// Check if the transaction was found
 	if resp == nil || resp.IsResultEmptyish() {
 		span.SetAttributes(attribute.Bool("tx_found", false))
-		lg.Debug().Str("txHash", txHash).Msg("tx NOT found on-chain - different tx with same nonce, returning error")
+		lg.Debug().Msg("tx NOT found on-chain - different tx with same nonce, returning error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
 	// Transaction found - verify it's the same transaction
 	jrr, err := resp.JsonRpcResponse()
 	if err != nil {
-		span.SetAttributes(attribute.String("parse_response_error", err.Error()))
-		lg.Debug().Err(err).Str("txHash", txHash).Msg("failed to parse verification response, returning original error")
+		span.SetAttributes(attribute.String("parse_response_error", "parse_failed"))
+		lg.Debug().Msg("failed to parse verification response, returning original error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
 	// Parse the transaction response to verify it matches
 	if jrr == nil || jrr.Error != nil {
 		span.SetAttributes(attribute.Bool("response_has_error", true))
-		lg.Debug().Str("txHash", txHash).Msg("verification response has error, returning original error")
+		lg.Debug().Msg("verification response has error, returning original error")
 		return nil, createNormalizedNonceTooLowError(originalErr)
 	}
 
@@ -256,7 +318,7 @@ func verifyAndHandleNonceTooLow(
 	// The transaction exists on-chain with the same hash, so this is idempotent
 	span.SetAttributes(attribute.Bool("tx_found", true))
 	span.SetAttributes(attribute.Bool("idempotent_success", true))
-	lg.Info().Str("txHash", txHash).Msg("tx FOUND on-chain - converting 'nonce too low' to idempotent success")
+	lg.Info().Msg("tx FOUND on-chain - converting 'nonce too low' to idempotent success")
 
 	return createSyntheticSuccessResponse(ctx, rq, txHash)
 }
@@ -308,6 +370,7 @@ func networkPostForward_eth_sendRawTransaction(
 		common.ErrCodeUpstreamsExhausted,
 		common.ErrCodeFailsafeRetryExceeded,
 		common.ErrCodeFailsafeTimeoutExceeded,
+		common.ErrCodeSendResultMismatch,
 	) {
 		lg.Debug().Str("errorCode", string(common.ErrorFingerprint(re))).Msg("error is not exhausted-class, skipping verification")
 		return nr, re
@@ -326,8 +389,8 @@ func networkPostForward_eth_sendRawTransaction(
 	// Extract the tx hash from the request (deterministic from signed bytes).
 	txHash, err := extractTxHashFromSendRawTransaction(ctx, nq)
 	if err != nil {
-		span.SetAttributes(attribute.String("parse_error", err.Error()))
-		lg.Debug().Err(err).Msg("failed to extract txHash for verification, returning original error")
+		span.SetAttributes(attribute.String("parse_error", "decode_failed"))
+		lg.Debug().Msg("failed to extract txHash for verification, returning original error")
 		return nr, re
 	}
 	span.SetAttributes(attribute.String("tx_hash", txHash))
@@ -357,20 +420,20 @@ func networkPostForward_eth_sendRawTransaction(
 		defer verifyResp.Release()
 	}
 	if verifyErr != nil {
-		span.SetAttributes(attribute.String("verify_error", verifyErr.Error()))
-		lg.Debug().Err(verifyErr).Str("txHash", txHash).Msg("network verification failed, returning original error")
-		return nr, re
+		span.SetAttributes(attribute.String("verify_error", "probe_failed"))
+		lg.Debug().Msg("network verification failed, send unconfirmed")
+		return nr, unconfirmedSendError(re, txHash)
 	}
 	if verifyResp == nil || verifyResp.IsResultEmptyish(verifyCtx) {
 		span.SetAttributes(attribute.Bool("tx_found", false))
-		lg.Debug().Str("txHash", txHash).Msg("tx not found in network, returning original error")
-		return nr, re
+		lg.Debug().Msg("tx not found in network, send unconfirmed")
+		return nr, unconfirmedSendError(re, txHash)
 	}
 	jrr, jrrErr := verifyResp.JsonRpcResponse()
 	if jrrErr != nil || jrr == nil || jrr.Error != nil {
 		span.SetAttributes(attribute.Bool("verify_response_invalid", true))
-		lg.Debug().Str("txHash", txHash).Msg("network verification response invalid, returning original error")
-		return nr, re
+		lg.Debug().Msg("network verification response invalid, send unconfirmed")
+		return nr, unconfirmedSendError(re, txHash)
 	}
 
 	// Cross-check: the returned tx object's "hash" field MUST equal the hash
@@ -380,22 +443,58 @@ func networkPostForward_eth_sendRawTransaction(
 	// mislead the caller into believing a tx landed when it did not.
 	returnedHash, peekErr := jrr.PeekStringByPath(verifyCtx, "hash")
 	if peekErr != nil {
-		span.SetAttributes(attribute.String("verify_peek_error", peekErr.Error()))
-		lg.Debug().Err(peekErr).Str("txHash", txHash).Msg("could not extract hash field from verification response, returning original error")
-		return nr, re
+		span.SetAttributes(attribute.String("verify_peek_error", "peek_failed"))
+		lg.Debug().Msg("could not extract hash field from verification response, send unconfirmed")
+		return nr, unconfirmedSendError(re, txHash)
 	}
 	if !strings.EqualFold(returnedHash, txHash) {
-		span.SetAttributes(attribute.String("verify_hash_mismatch", returnedHash))
+		span.SetAttributes(attribute.Bool("verify_hash_mismatch", true))
 		lg.Warn().Msg("verification response carries a different tx hash than submitted — refusing synthetic success")
-		return nr, re
+		return nr, unconfirmedSendError(re, txHash)
 	}
 
 	// Tx is present and matches. The broadcast effectively succeeded — return a synthetic success.
 	span.SetAttributes(attribute.Bool("tx_found", true))
 	span.SetAttributes(attribute.Bool("synthetic_success", true))
-	lg.Info().Str("txHash", txHash).Msg("exhausted error overridden: tx found in network, returning synthetic success")
+	lg.Info().Msg("exhausted error overridden: tx found in network, returning synthetic success")
 	resp, err := createSyntheticSuccessResponse(ctx, nq, txHash)
 	return resp.MarkLocal(), err
+}
+
+// sendMayHaveLeftMessage is the client-facing message for a send that may have left
+// but that the hash probe could not confirm.
+const sendMayHaveLeftMessage = "transaction may have been sent; check by hash"
+
+// unconfirmedSendError decides what the client hears when the hash probe does not
+// confirm a send. A send that timed out or lost its transport may have reached an
+// upstream, so the client gets JSON-RPC -32000 with the computed hash to check. Any
+// other failure keeps its original error. The hash is the client's own, computed
+// from the bytes the client sent.
+func unconfirmedSendError(originalErr error, txHash string) error {
+	if !common.HasErrorCode(originalErr,
+		common.ErrCodeFailsafeTimeoutExceeded,
+		common.ErrCodeEndpointRequestTimeout,
+		common.ErrCodeEndpointTransportFailure,
+		common.ErrCodeSendResultMismatch,
+	) {
+		return originalErr
+	}
+	return createSendMayHaveLeftError(txHash)
+}
+
+// createSendMayHaveLeftError builds the -32000 client error. Its cause is left
+// out on purpose: the upstream's raw error text must not leave in this error.
+func createSendMayHaveLeftError(txHash string) error {
+	return common.NewErrJsonRpcExceptionInternal(
+		int(common.JsonRpcErrorCallException),
+		common.JsonRpcErrorCallException,
+		sendMayHaveLeftMessage,
+		nil,
+		map[string]interface{}{
+			"data":                   txHash,
+			"retryableTowardNetwork": false,
+		},
+	)
 }
 
 // createNormalizedNonceTooLowError creates a normalized error for nonce-too-low mismatch cases.

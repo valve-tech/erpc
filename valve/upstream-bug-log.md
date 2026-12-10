@@ -8132,3 +8132,22 @@ must read the wildcard slot as `GetOrderedInLane` does; a lane slot; and,
 once entry 210 is fixed, an `excludeIf` placed after `preferTag` (false).
 
 Fork-only: upstream has no `TierExcludedOnly`.
+
+## 212. A send succeeds with a hash the client did not sign, and a send that may have left reads as a plain failure
+
+**Status: FIXED in the fork.** `TestUpstreamPostForward_SuccessResultMustBeSentHash`
+(`architecture/evm/eth_sendRawTransaction_resulthash_test.go`) and
+`TestNetworkPostForward_SendThatMayHaveLeft`
+(`architecture/evm/eth_sendRawTransaction_maysent_test.go`) pin it.
+
+An upstream's success answer to `eth_sendRawTransaction` passed to the client
+whatever hash it named. A send that timed out or lost its transport, and that
+the hash probe could not find, answered with the exhausted-upstreams error. That
+error reads as a definite rejection and invites a resend.
+
+The fix decodes the signed bytes locally. A success must name that hash, ignoring
+case, or it becomes an error that is not retryable toward the network. An
+unconfirmed timed-out or transport-failed send answers -32000 with the message
+"transaction may have been sent; check by hash" and the hash in `data`.
+
+Not reported upstream yet. The same code is in upstream.
