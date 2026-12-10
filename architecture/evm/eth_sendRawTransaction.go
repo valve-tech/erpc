@@ -415,19 +415,19 @@ func networkPostForward_eth_sendRawTransaction(
 	}
 	if verifyErr != nil {
 		span.SetAttributes(attribute.String("verify_error", verifyErr.Error()))
-		lg.Debug().Err(verifyErr).Str("txHash", txHash).Msg("network verification failed, returning original error")
-		return nr, re
+		lg.Debug().Msg("network verification failed, send unconfirmed")
+		return nr, unconfirmedSendError(re, txHash)
 	}
 	if verifyResp == nil || verifyResp.IsResultEmptyish(verifyCtx) {
 		span.SetAttributes(attribute.Bool("tx_found", false))
-		lg.Debug().Str("txHash", txHash).Msg("tx not found in network, returning original error")
-		return nr, re
+		lg.Debug().Msg("tx not found in network, send unconfirmed")
+		return nr, unconfirmedSendError(re, txHash)
 	}
 	jrr, jrrErr := verifyResp.JsonRpcResponse()
 	if jrrErr != nil || jrr == nil || jrr.Error != nil {
 		span.SetAttributes(attribute.Bool("verify_response_invalid", true))
-		lg.Debug().Str("txHash", txHash).Msg("network verification response invalid, returning original error")
-		return nr, re
+		lg.Debug().Msg("network verification response invalid, send unconfirmed")
+		return nr, unconfirmedSendError(re, txHash)
 	}
 
 	// Cross-check: the returned tx object's "hash" field MUST equal the hash
@@ -438,13 +438,13 @@ func networkPostForward_eth_sendRawTransaction(
 	returnedHash, peekErr := jrr.PeekStringByPath(verifyCtx, "hash")
 	if peekErr != nil {
 		span.SetAttributes(attribute.String("verify_peek_error", peekErr.Error()))
-		lg.Debug().Err(peekErr).Str("txHash", txHash).Msg("could not extract hash field from verification response, returning original error")
-		return nr, re
+		lg.Debug().Msg("could not extract hash field from verification response, send unconfirmed")
+		return nr, unconfirmedSendError(re, txHash)
 	}
 	if !strings.EqualFold(returnedHash, txHash) {
-		span.SetAttributes(attribute.String("verify_hash_mismatch", returnedHash))
+		span.SetAttributes(attribute.Bool("verify_hash_mismatch", true))
 		lg.Warn().Msg("verification response carries a different tx hash than submitted — refusing synthetic success")
-		return nr, re
+		return nr, unconfirmedSendError(re, txHash)
 	}
 
 	// Tx is present and matches. The broadcast effectively succeeded — return a synthetic success.
@@ -453,6 +453,41 @@ func networkPostForward_eth_sendRawTransaction(
 	lg.Info().Str("txHash", txHash).Msg("exhausted error overridden: tx found in network, returning synthetic success")
 	resp, err := createSyntheticSuccessResponse(ctx, nq, txHash)
 	return resp.MarkLocal(), err
+}
+
+// sendMayHaveLeftMessage is the client-facing message for a send that may have left
+// but that the hash probe could not confirm.
+const sendMayHaveLeftMessage = "transaction may have been sent; check by hash"
+
+// unconfirmedSendError decides what the client hears when the hash probe does not
+// confirm a send. A send that timed out or lost its transport may have reached an
+// upstream, so the client gets JSON-RPC -32000 with the computed hash to check. Any
+// other failure keeps its original error. The hash is the client's own, computed
+// from the bytes the client sent.
+func unconfirmedSendError(originalErr error, txHash string) error {
+	if !common.HasErrorCode(originalErr,
+		common.ErrCodeFailsafeTimeoutExceeded,
+		common.ErrCodeEndpointRequestTimeout,
+		common.ErrCodeEndpointTransportFailure,
+	) {
+		return originalErr
+	}
+	return createSendMayHaveLeftError(txHash)
+}
+
+// createSendMayHaveLeftError builds the -32000 client error. Its cause is left
+// out on purpose: the upstream's raw error text must not leave in this error.
+func createSendMayHaveLeftError(txHash string) error {
+	return common.NewErrJsonRpcExceptionInternal(
+		int(common.JsonRpcErrorCallException),
+		common.JsonRpcErrorCallException,
+		sendMayHaveLeftMessage,
+		nil,
+		map[string]interface{}{
+			"data":                   txHash,
+			"retryableTowardNetwork": false,
+		},
+	)
 }
 
 // createNormalizedNonceTooLowError creates a normalized error for nonce-too-low mismatch cases.

@@ -2668,7 +2668,9 @@ func TestNetwork_SendRawTransaction_FireAndForget(t *testing.T) {
 	// "nonce too high" while up-to-date upstreams accept the transaction.
 	// That refusal must never be the client's answer while another upstream
 	// accepts.
-	const acceptedTxHash = "0x0a8c6b4a9d1e1f0d6b3c9e2f4a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7"
+	// The hash of sampleSignedTx, as go-ethereum derives it from the signed bytes.
+	// An upstream success must name this hash, so the fixture must not invent one.
+	const acceptedTxHash = "0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788"
 	mockLaggingAndFreshUpstreams := func(lagging string, fresh []string, freshDelay time.Duration) (refusals *atomic.Int64) {
 		refusals = &atomic.Int64{}
 		gock.New("http://" + lagging + ".localhost").
