@@ -13,17 +13,6 @@ type rangeHolder interface {
 	EvmAwaitRangeHolder(ctx context.Context, req *common.NormalizedRequest, u common.Upstream, toBlock int64) bool
 }
 
-// rangeHeldBy reports whether up holds block bn by its own evidence. A network
-// that can wait (rangeHolder) waits a bounded time for up to reach bn; one that
-// cannot answers false without waiting.
-func rangeHeldBy(ctx context.Context, nw common.Network, req *common.NormalizedRequest, up common.Upstream, bn int64) bool {
-	h, ok := nw.(rangeHolder)
-	if !ok {
-		return false
-	}
-	return h.EvmAwaitRangeHolder(ctx, req, up, bn)
-}
-
 // CheckBlockRangeAvailability verifies that both fromBlock and toBlock are available
 // on the given upstream. This is used for range-based methods like eth_getLogs,
 // trace_filter, and arbtrace_filter.
@@ -72,7 +61,9 @@ func CheckBlockRangeAvailability(
 			need, maxBound = toBlock+*m, toBlock
 		}
 		if toBlock >= minBound && toBlock <= maxBound && !common.EvmHeadReaches(up, statePoller.LatestBlock(), need) {
-			available = rangeHeldBy(ctx, nw, req, up, need)
+			if h, ok := nw.(rangeHolder); ok {
+				available = h.EvmAwaitRangeHolder(ctx, req, up, need)
+			}
 		}
 	}
 	if !available {
