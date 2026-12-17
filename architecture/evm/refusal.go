@@ -150,7 +150,7 @@ func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead,
 		switch {
 		case !nearFuture(h, bt, n, now):
 			v.Rule = common.HeadFuture
-		case !wait && n-h.Ceiling <= 2:
+		case !wait && n-h.Ceiling <= nearFutureBlockMargin:
 			// A node can hold such a block before its report shows it, and
 			// an instance with no push feed reads reports late.
 			v.Rule = common.HeadBand
@@ -175,6 +175,12 @@ func DecideHeadRefusal(ctx context.Context, nw common.Network, h common.EvmHead,
 	return v
 }
 
+// nearFutureBlockMargin is the blocks past the counted reports that nearFuture
+// still admits: the block the chain may make after a report, and one for a
+// reporter that trailed it by a block. The latest-range wait (eth_getLogs)
+// uses it as its lead bound too.
+const nearFutureBlockMargin = 2
+
 // nearFuture reports whether n, above h's ceiling, waits for it (spec §6.4
 // near future): n is at most W of chain plus 2 blocks above where the
 // counted reports put the chain now, the report furthest along once the
@@ -186,7 +192,7 @@ func nearFuture(h common.EvmHead, bt time.Duration, n int64, now time.Time) bool
 		return true
 	}
 	reach := h.Reach + int64(max(0, now.Sub(h.ReachAt))/bt)
-	return n-reach <= int64(health.FreshnessWindow(bt)/bt)+2
+	return n-reach <= int64(health.FreshnessWindow(bt)/bt)+nearFutureBlockMargin
 }
 
 // EmptyResultBeyondConfidence reports whether an empty answer for rq is its answer rather

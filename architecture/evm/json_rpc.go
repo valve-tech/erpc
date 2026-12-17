@@ -265,6 +265,11 @@ func rangeSentAsTag(filter map[string]interface{}) bool {
 	return false
 }
 
+// isGetLogsToBlockPath reports whether path is params[0].toBlock.
+func isGetLogsToBlockPath(path []interface{}) bool {
+	return len(path) == 2 && path[0] == 0 && path[1] == "toBlock"
+}
+
 // absentRangeFilter is the filter of a range method whose absent bounds
 // mean "latest" (spec §7 family 4; not arbtrace_filter, see
 // stateBlockParam), else nil.
@@ -388,6 +393,12 @@ func NormalizeHttpJsonRpc(ctx context.Context, nrq *common.NormalizedRequest, jr
 	}
 	var changes []change
 
+	// A "latest" toBlock of eth_getLogs is the range's own end (getLogsLatestToBlock).
+	jrq.RLock()
+	logsParams := jrq.Params
+	jrq.RUnlock()
+	logsLatestTo := getLogsLatestToBlock(ctx, nrq, method, logsParams)
+
 	for _, p := range paramsToProcess {
 		var (
 			newVal  interface{}
@@ -448,6 +459,9 @@ func NormalizeHttpJsonRpc(ctx context.Context, nrq *common.NormalizedRequest, jr
 						seenFinalized = true
 					}
 					n := tagBlockNumber(ctx, nrq, methodCfg, blockRef)
+					if n > 0 && blockRef == "latest" && logsLatestTo > 0 && isGetLogsToBlockPath(p.path) {
+						n = logsLatestTo
+					}
 					if hx, herr := common.NormalizeHex(n); n > 0 && herr == nil {
 						// Only replace when not a top-level object param
 						if !isTopLevelParamOfMap {
@@ -506,6 +520,9 @@ func NormalizeHttpJsonRpc(ctx context.Context, nrq *common.NormalizedRequest, jr
 		seenLatest = true
 		var val interface{} = "latest"
 		n := tagBlockNumber(ctx, nrq, methodCfg, "latest")
+		if n > 0 && logsLatestTo > 0 && isGetLogsToBlockPath(path) {
+			n = logsLatestTo
+		}
 		if hx, herr := common.NormalizeHex(n); n > 0 && herr == nil {
 			val = hx
 			cacheBlockNumber(n)
