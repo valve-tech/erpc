@@ -3694,10 +3694,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				//  - Otherwise emptyish results continue to the next upstream.
 				if err == nil && r != nil && !r.IsObjectNull() {
 					emptyish := isEmptyNetworkResult(method, r)
-					acceptEmpty := !emptyish || finalEmpty ||
+					// An empty answer above the tracked head is never final (HeadRefusal.AboveLatest).
+					acceptEmpty := !emptyish || (!refusal.AboveLatestRange(method) && (finalEmpty ||
 						(!consensusRuns && (refusal.AboveFirm() && !emptyAnswer ||
 							!refusal.AboveFirm() && failsafeExecutor.acceptsEmptyResult(method, r) ||
-							common.UpstreamEmptyIsAuthoritative(u, method, effectiveReq, r)))
+							common.UpstreamEmptyIsAuthoritative(u, method, effectiveReq, r)))))
 					send := func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
 						vlg := lg.With().Str("upstreamId", v.Id()).Logger()
 						vr, verr := tryForward(v, effectiveReq, c, &vlg, hedges, attempts, snap.Retries)
@@ -3870,6 +3871,16 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// wrapper to evaluate. Prefer a valid response over an error so
 		// the delay function can detect empty results and apply
 		// emptyResultDelay.
+		// An empty answer above the tracked head is not served as the answer: the
+		// block is not known yet, so the client gets a retryable error instead.
+		if bestResp != nil && effectiveReq.HeadRefusal().AboveLatestRange(method) && isEmptyNetworkResult(method, bestResp) {
+			return nil, &common.ErrUpstreamBlockUnavailable{
+				BaseError: common.BaseError{
+					Code:    common.ErrCodeUpstreamBlockUnavailable,
+					Message: fmt.Sprintf("block not found for %s, requested block %d is above the tracked head %d", method, effectiveReq.HeadRefusal().Block, effectiveReq.HeadRefusal().Latest),
+				},
+			}
+		}
 		if bestResp != nil {
 			st := effectiveReq.ExecState()
 			st.MarkUpstreamAttemptWon(bestResp.UpstreamId())
@@ -4020,6 +4031,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 	}
 
 	isEmpty := resp == nil || resp.IsObjectNull(ctx) || resp.IsResultEmptyish(ctx)
+	// A failed forward whose last answer is empty above the tracked head serves
+	// the error, never that empty answer (HeadRefusal.AboveLatest).
+	if execErr != nil && resp != nil && req.HeadRefusal().AboveLatestRange(method) && isEmptyNetworkResult(method, resp) {
+		resp, isEmpty = nil, true
+	}
 	forwardSpan.SetAttributes(attribute.Bool("response.emptyish", isEmpty))
 	if isEmpty {
 		lg.Trace().Msgf("response is empty")
