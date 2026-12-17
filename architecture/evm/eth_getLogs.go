@@ -542,6 +542,11 @@ func upstreamPreForward_eth_getLogs(ctx context.Context, n common.Network, u com
 	}
 
 	if enforceRange {
+		if fromBlock > toBlock && tb == "latest" && rangeHeldBy(ctx, n, nrq, up, fromBlock) {
+			// The tracked head trails the node the caller just read N+1 from.
+			// This upstream holds fromBlock, so it resolves "latest" itself.
+			return false, nil, nil
+		}
 		if fromBlock > toBlock {
 			return true, nil, common.NewErrInvalidRequest(
 				errors.New("fromBlock (" + strconv.FormatInt(fromBlock, 10) + ") must be less than or equal to toBlock (" + strconv.FormatInt(toBlock, 10) + ")"),
