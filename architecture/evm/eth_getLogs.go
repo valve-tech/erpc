@@ -215,6 +215,60 @@ func isHexDigits(s string) bool {
 	return true
 }
 
+// resolveGetLogsRange resolves both bounds of an eth_getLogs range to block
+// numbers (0 when a bound does not resolve). A "latest" toBlock resolves through
+// getLogsLatestTo, so the hard limits, the network hook and the request's
+// interpolation all see the same range.
+func resolveGetLogsRange(ctx context.Context, n common.Network, fbStr, tbStr string) (fromHex string, fromBlock int64, toHex string, toBlock int64) {
+	fromHex, fromBlock = resolveBlockTagForGetLogs(ctx, n, fbStr)
+	toHex, toBlock = resolveBlockTagForGetLogs(ctx, n, tbStr)
+	if fromHex == "" || toHex == "" || tbStr != "latest" {
+		return fromHex, fromBlock, toHex, toBlock
+	}
+	if top := getLogsLatestTo(fromBlock, toBlock); top != toBlock {
+		toBlock = top
+		toHex, _ = common.NormalizeHex(top)
+	}
+	return fromHex, fromBlock, toHex, toBlock
+}
+
+// getLogsLatestTo is the block a "latest" toBlock stands for, given the range's
+// fromBlock and the tracked head. A fromBlock one or two blocks past the head
+// is the caught-up case (the node reported it first), so the range is that one
+// block and the head is not consulted again. Any farther fromBlock keeps the
+// head, so the range is inverted and refused at once. The margin is
+// nearFutureBlockMargin, the refusal rule's own near-future bound.
+func getLogsLatestTo(fromBlock, head int64) int64 {
+	if fromBlock > head && fromBlock <= head+nearFutureBlockMargin {
+		return fromBlock
+	}
+	return head
+}
+
+// getLogsLatestToBlock is the number a "latest" (or absent) toBlock of an
+// eth_getLogs request is interpolated to. It is 0 for any other method, a
+// blockHash filter, or a fromBlock that does not resolve: the caller keeps its
+// own number then.
+func getLogsLatestToBlock(ctx context.Context, nrq *common.NormalizedRequest, method string, params []interface{}) int64 {
+	if method != "eth_getLogs" || len(params) == 0 {
+		return 0
+	}
+	filter, ok := params[0].(map[string]interface{})
+	if !ok || filter["blockHash"] != nil {
+		return 0
+	}
+	network := nrq.Network()
+	if network == nil {
+		return 0
+	}
+	ctx = context.WithValue(ctx, common.RequestContextKey, nrq)
+	fromHex, _, _, toBlock := resolveGetLogsRange(ctx, network, rangeBound(filter, "fromBlock"), "latest")
+	if fromHex == "" {
+		return 0
+	}
+	return toBlock
+}
+
 // checkGetLogsHardLimits resolves an eth_getLogs range and enforces the
 // network's hard limits (getLogsMaxAllowedRange/Addresses/Topics). They depend
 // only on network config, never on the selected upstreams, so the project hook
@@ -225,8 +279,7 @@ func isHexDigits(s string) bool {
 // (unresolvable tag, no state yet); no limit is checked then and the request
 // passes through, as it always has.
 func checkGetLogsHardLimits(ctx context.Context, n common.Network, fbStr, tbStr string, addrCount, topicCount int64) (fromBlock, toBlock int64, resolved bool, err error) {
-	fromHex, fromBlock := resolveBlockTagForGetLogs(ctx, n, fbStr)
-	toHex, toBlock := resolveBlockTagForGetLogs(ctx, n, tbStr)
+	fromHex, fromBlock, toHex, toBlock := resolveGetLogsRange(ctx, n, fbStr, tbStr)
 	// Block 0 is genesis: the resolver returns ("0x0", 0). An unresolved tag
 	// returns ("", 0). A numeric check treats genesis as unresolved and skips
 	// every hard limit, so an over-cap 0x0–0xN request is still served from cache.

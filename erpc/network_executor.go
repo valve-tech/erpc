@@ -224,6 +224,12 @@ func isEmptyArray(resp *common.NormalizedResponse) bool {
 		len(bytes.Trim(result[1:len(result)-1], " \t\r\n")) == 0
 }
 
+// requestMethod is req's JSON-RPC method, "" when it cannot be read.
+func requestMethod(req *common.NormalizedRequest) string {
+	method, _ := req.Method()
+	return method
+}
+
 func isEmptyNetworkResult(method string, resp *common.NormalizedResponse) bool {
 	return resp.IsResultEmptyish() || (emptyForEmptyBlock(method) && isEmptyArray(resp))
 }
@@ -803,7 +809,7 @@ func (e *networkExecutor) runHedge(
 		// rule spent has its answer, its null or missing data included
 		// (spec §6.4 band): no sibling hedge is waited for. Kept waiting,
 		// it answered a hedge delay late (optimism: 500 ms).
-		if v := req.HeadRefusal(); spentAnswer(req, err) && v.Unannounced() && evm.AnswersAtOnce(req) {
+		if v := req.HeadRefusal(); spentAnswer(req, err) && v.Unannounced() && !v.AboveLatestRange(requestMethod(req)) && evm.AnswersAtOnce(req) {
 			if m, _ := req.Method(); err != nil || r != nil && isEmptyNetworkResult(m, r) {
 				kept = true
 				return true
@@ -855,8 +861,9 @@ func (e *networkExecutor) runHedge(
 			// An empty answer is usable when the accept list takes it, when the
 			// upstream that gave it is authoritative for the method, or when an
 			// answered null settles it. Any one of them is enough.
-			if !e.acceptsEmptyResult(method, r) && !common.UpstreamEmptyIsAuthoritative(r.Upstream(), method, req, r) &&
-				!answeredNull(req, consensusSlot) {
+			// An empty answer above the tracked head is never kept (HeadRefusal.AboveLatest).
+			if req.HeadRefusal().AboveLatestRange(method) || (!e.acceptsEmptyResult(method, r) && !common.UpstreamEmptyIsAuthoritative(r.Upstream(), method, req, r) &&
+				!answeredNull(req, consensusSlot)) {
 				return false
 			}
 		}
