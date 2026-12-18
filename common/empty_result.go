@@ -269,16 +269,6 @@ func upstreamHasRequestedBlock(u Upstream, req *NormalizedRequest) bool {
 	if bn <= 0 {
 		return false
 	}
-	// A block above the network's tracked head is never final: an upstream may
-	// hold it by its own evidence while the network does not know it yet, and an
-	// empty answer from it would be read as a true empty block.
-	if method, _ := req.Method(); strings.EqualFold(method, "eth_getLogs") {
-		if nw := req.Network(); nw != nil {
-			if tracked := EvmHeadOf(nw, context.Background(), req).Latest; tracked > 0 && bn > tracked {
-				return false
-			}
-		}
-	}
 	eu, ok := u.(EvmUpstream)
 	if !ok {
 		return false

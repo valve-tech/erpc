@@ -2870,17 +2870,6 @@ func (n *Network) lateLast(upsList []common.Upstream) []common.Upstream {
 	return out
 }
 
-// aboveLatestRangeError is the retryable error served in place of an empty
-// eth_getLogs answer whose block is above the tracked head.
-func aboveLatestRangeError(req *common.NormalizedRequest, method string) error {
-	return &common.ErrUpstreamBlockUnavailable{
-		BaseError: common.BaseError{
-			Code:    common.ErrCodeUpstreamBlockUnavailable,
-			Message: fmt.Sprintf("block not found for %s, requested block %d is above the tracked head %d", method, req.HeadRefusal().Block, req.HeadRefusal().Latest),
-		},
-	}
-}
-
 func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*common.NormalizedResponse, error) {
 	startTime := time.Now()
 	req.SetNetwork(n)
@@ -3705,11 +3694,10 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 				//  - Otherwise emptyish results continue to the next upstream.
 				if err == nil && r != nil && !r.IsObjectNull() {
 					emptyish := isEmptyNetworkResult(method, r)
-					// An empty answer above the tracked head is never final (HeadRefusal.AboveLatest).
-					acceptEmpty := !emptyish || (!refusal.AboveLatestRange(method) && (finalEmpty ||
+					acceptEmpty := !emptyish || finalEmpty ||
 						(!consensusRuns && (refusal.AboveFirm() && !emptyAnswer ||
 							!refusal.AboveFirm() && failsafeExecutor.acceptsEmptyResult(method, r) ||
-							common.UpstreamEmptyIsAuthoritative(u, method, effectiveReq, r)))))
+							common.UpstreamEmptyIsAuthoritative(u, method, effectiveReq, r)))
 					send := func(c context.Context, v common.Upstream) (*common.NormalizedResponse, error) {
 						vlg := lg.With().Str("upstreamId", v.Id()).Logger()
 						vr, verr := tryForward(v, effectiveReq, c, &vlg, hedges, attempts, snap.Retries)
@@ -3882,11 +3870,6 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		// wrapper to evaluate. Prefer a valid response over an error so
 		// the delay function can detect empty results and apply
 		// emptyResultDelay.
-		// An empty answer above the tracked head is not served as the answer: the
-		// block is not known yet, so the client gets a retryable error instead.
-		if bestResp != nil && effectiveReq.HeadRefusal().AboveLatestRange(method) && isEmptyNetworkResult(method, bestResp) {
-			return nil, aboveLatestRangeError(effectiveReq, method)
-		}
 		if bestResp != nil {
 			st := effectiveReq.ExecState()
 			st.MarkUpstreamAttemptWon(bestResp.UpstreamId())
@@ -3966,11 +3949,6 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			translatedErr = common.NewErrFailsafeTimeoutExceeded(common.ScopeNetwork, translatedErr, &startTime)
 		}
 		translatedErr = n.pinStateError(ctx, req, method, translatedErr)
-		// Above the tracked head no node served the range: the block is not yet
-		// available, so the retryable -32014 replaces the exhausted aggregate.
-		if req.HeadRefusal().AboveLatestRange(method) && common.HasErrorCode(translatedErr, common.ErrCodeUpstreamsExhausted) {
-			translatedErr = aboveLatestRangeError(req, method)
-		}
 		// Don't override consensus results with last valid response from individual upstreams
 		// For example if 1 upstream gives empty response another 3 give "reverted" error,
 		// we should still return reverted error, even though there was an empty response before.
@@ -4016,12 +3994,6 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 		}
 	}
 
-	// Before the cache write: an empty answer above the tracked head is never stored.
-	// A failed forward whose last answer is empty above the tracked head serves
-	// the error, never that empty answer (HeadRefusal.AboveLatest).
-	if execErr != nil && resp != nil && req.HeadRefusal().AboveLatestRange(method) && isEmptyNetworkResult(method, resp) {
-		resp, execErr = nil, aboveLatestRangeError(req, method)
-	}
 	// A by-hash answer above Latest goes out as it came, uncached: its hash
 	// may be provisional (spec §6.4 by-hash answer).
 	uncached := n.cfg.Architecture == common.ArchitectureEvm && n.byHashAboveLatest(ctx, req, resp)
@@ -4127,17 +4099,6 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			}
 			return true
 		})
-	}
-
-	// Only the above-head override above reaches here with an error and no response.
-	if execErr != nil && resp == nil {
-		req.ExecState().Apply(forwardSpan)
-		if mlx != nil {
-			n.closeMultiplexer(ctx, mlx, nil, execErr)
-		}
-		req.ClearLastValidResponse()
-		n.countRefusal(ctx, req, nil, execErr, sent)
-		return nil, execErr
 	}
 
 	if mlx != nil {

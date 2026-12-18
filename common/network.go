@@ -194,14 +194,6 @@ func (r *HeadRefusal) AboveFirm() bool {
 	return r != nil && r.Rule != HeadServe
 }
 
-// AboveLatestRange reports whether an eth_getLogs range (method) has its block
-// above the tracked head it was decided against. An empty answer for such a
-// range is never final: the network does not know the block yet, whatever an
-// upstream answers. Other methods keep their empty answers.
-func (r *HeadRefusal) AboveLatestRange(method string) bool {
-	return strings.EqualFold(method, "eth_getLogs") && r != nil && r.Latest > 0 && r.Block > r.Latest
-}
-
 // Final reports whether an empty answer now may be the request's answer:
 // a leg took its miss.
 func (r *HeadRefusal) Final() bool {
