@@ -3966,6 +3966,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 			translatedErr = common.NewErrFailsafeTimeoutExceeded(common.ScopeNetwork, translatedErr, &startTime)
 		}
 		translatedErr = n.pinStateError(ctx, req, method, translatedErr)
+		// Above the tracked head no node served the range: the block is not yet
+		// available, so the retryable -32014 replaces the exhausted aggregate.
+		if req.HeadRefusal().AboveLatestRange(method) && common.HasErrorCode(translatedErr, common.ErrCodeUpstreamsExhausted) {
+			translatedErr = aboveLatestRangeError(req, method)
+		}
 		// Don't override consensus results with last valid response from individual upstreams
 		// For example if 1 upstream gives empty response another 3 give "reverted" error,
 		// we should still return reverted error, even though there was an empty response before.
@@ -4126,9 +4131,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 
 	// Only the above-head override above reaches here with an error and no response.
 	if execErr != nil && resp == nil {
+		req.ExecState().Apply(forwardSpan)
 		if mlx != nil {
 			n.closeMultiplexer(ctx, mlx, nil, execErr)
 		}
+		req.ClearLastValidResponse()
 		n.countRefusal(ctx, req, nil, execErr, sent)
 		return nil, execErr
 	}
