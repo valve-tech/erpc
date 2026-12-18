@@ -4888,6 +4888,12 @@ func (n *Network) waitForMultiplexResult(ctx context.Context, mlx *Multiplexer, 
 		// Leader finished - copy the response
 		// Lock protects against concurrent reads, cleanup waits for copyWg so response is valid
 		mlx.mu.RLock()
+		// The leader's client cancelled, not this request's: nil, nil makes
+		// handleMultiplexing forward this request anew, on its own context.
+		if errors.Is(mlx.err, context.Canceled) && ctx.Err() == nil {
+			mlx.mu.RUnlock()
+			return nil, nil
+		}
 		out, err := common.CopyResponseForRequest(ctx, mlx.resp, req)
 		resultErr := mlx.err
 		mlx.mu.RUnlock()
