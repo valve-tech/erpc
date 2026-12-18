@@ -54,7 +54,6 @@ type latestRangeOptions struct {
 	warmHead   bool   // the poller reports latestRangeHead; false leaves the head cold (0)
 	logsResult string // the upstream's eth_getLogs answer
 	holdsNext  bool   // the by-number probe for N+1 answers a block
-	emptyCache bool   // caches empty answers in memory, to test what the cache keeps
 }
 
 // latestRangeEndpoint is one fake upstream: its id, and its eth_getLogs HTTP status and body.
@@ -111,16 +110,6 @@ func setupLatestRangeEndpoints(t *testing.T, opts latestRangeOptions, endpoints 
 			Upstreams: upstreams,
 		}},
 		RateLimiters: &common.RateLimiterConfig{},
-	}
-	if opts.emptyCache {
-		cfg.Database = &common.DatabaseConfig{EvmJsonRpcCache: &common.CacheConfig{
-			Connectors: []*common.ConnectorConfig{{Id: "memory", Driver: common.DriverMemory, Memory: &common.MemoryConnectorConfig{MaxItems: 100000, MaxTotalSize: "1GB"}}},
-			Policies: []*common.CachePolicyConfig{{
-				Network: "*", Method: "*", Connector: "memory", Empty: common.CacheEmptyBehaviorAllow,
-				Finality: common.DataFinalityStateRealtime,
-				TTL:      common.FixedDuration(5 * time.Minute),
-			}},
-		}}
 	}
 	send, _, _, shutdown, erpcInstance := createServerTestFixtures(cfg, t)
 	t.Cleanup(shutdown)
@@ -233,15 +222,58 @@ func TestEthGetLogs_LatestFarAheadOfColdHead_TodaysBehaviourPinned(t *testing.T)
 	assert.Less(t, elapsed, 3*time.Second, "a cold head must not wait a full bound per request")
 }
 
-// An upstream that answers [] for N+1 while its head is N must not make [] final:
-// the client gets no empty answer for a block that exists.
-func TestEthGetLogs_LatestAheadOfHead_EmptyAnswerIsNotFinal(t *testing.T) {
-	send, up := setupLatestRange(t, latestRangeOptions{enforce: true, warmHead: true, logsResult: `{"jsonrpc":"2.0","id":1,"result":[]}`, holdsNext: true})
+// emptyGetLogsAnswer is an eth_getLogs answer with no logs.
+const emptyGetLogsAnswer = `{"jsonrpc":"2.0","id":1,"result":[]}`
 
-	_, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`, nil, nil)
-	require.NotEmpty(t, up.logsCalls(), "the upstream must be asked")
-	assert.Contains(t, body, `"code":-32014`, "an empty answer for N+1 must be the retryable -32014 error: %s", body)
-	assert.NotContains(t, body, `"result":[]`, "an empty answer for N+1 must not reach the client as final")
+// latestRangeLogsCalls counts the eth_getLogs bodies received by all upstreams.
+func latestRangeLogsCalls(ups map[string]*latestRangeUpstream) int {
+	total := 0
+	for _, up := range ups {
+		total += len(up.logsCalls())
+	}
+	return total
+}
+
+// A numbered range one or two blocks past the tracked head is a range at the tip,
+// as 0.3.0.26 treats it. rpc1 reports N+1 and answers []; rpc2 reports N, so the
+// tracked head stays at N. The empty answer from rpc1 is final, and no upstream is
+// asked twice: no retryable -32014 and no fan-out.
+func TestEthGetLogs_NumberedAboveHead_EmptyFromUpstreamAtToBlockIsFinal(t *testing.T) {
+	for _, toBlock := range []string{"0x11118889", "0x1111888a"} {
+		t.Run(toBlock, func(t *testing.T) {
+			endpoints := []latestRangeEndpoint{
+				{id: "rpc1", latest: toBlock, logsStatus: http.StatusOK, logsResult: emptyGetLogsAnswer},
+				{id: "rpc2", logsStatus: http.StatusOK, logsResult: emptyGetLogsAnswer},
+			}
+			send, ups := setupLatestRangeEndpoints(t, latestRangeOptions{enforce: true, warmHead: true, holdsNext: true}, endpoints)
+
+			status, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"`+toBlock+`"}]}`, nil, nil)
+			require.Equal(t, http.StatusOK, status, "body: %s", body)
+			assert.Contains(t, body, `"result":[]`, "the empty answer at the tip is final: %s", body)
+			assert.NotContains(t, body, "-32014", "an empty answer above the tracked head must not become -32014: %s", body)
+			assert.Equal(t, 1, latestRangeLogsCalls(ups), "exactly one upstream call, no fan-out")
+		})
+	}
+}
+
+// toBlock "latest" with a fromBlock one block past the tracked head resolves to
+// that block, so the request is the numbered range N+1..N+1 and gets the same
+// answer. rpc2 keeps the tracked head at N; rpc1 reports N+1 and answers [].
+func TestEthGetLogs_LatestResolvedAboveHead_EmptyFromUpstreamAtToBlockIsFinal(t *testing.T) {
+	endpoints := []latestRangeEndpoint{
+		{id: "rpc1", latest: "0x11118889", logsStatus: http.StatusOK, logsResult: emptyGetLogsAnswer},
+		{id: "rpc2", logsStatus: http.StatusOK, logsResult: emptyGetLogsAnswer},
+	}
+	send, ups := setupLatestRangeEndpoints(t, latestRangeOptions{enforce: true, warmHead: true, holdsNext: true}, endpoints)
+
+	status, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`, nil, nil)
+	require.Equal(t, http.StatusOK, status, "body: %s", body)
+	assert.Contains(t, body, `"result":[]`, "the empty answer at the tip is final: %s", body)
+	assert.NotContains(t, body, "-32014", "body: %s", body)
+	assert.Equal(t, 1, latestRangeLogsCalls(ups), "exactly one upstream call, no fan-out")
+	calls := ups["rpc1"].logsCalls()
+	require.NotEmpty(t, calls, "rpc1 must be asked")
+	assert.Contains(t, calls[0], `"toBlock":"0x11118889"`, "the upstream must receive the numbered range N+1..N+1")
 }
 
 // Forms the change must not touch: each reaches the upstream as the client sent it.
@@ -265,35 +297,17 @@ func TestEthGetLogs_OtherForms_Unchanged(t *testing.T) {
 // A log of N+1, the answer an upstream that holds the block gives.
 const latestRangeLogsOfNextBlock = `{"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"0x11118889","logIndex":"0x0","transactionHash":"0x` + "ee" + `"}]}`
 
-// Upstream A answers [] for N+1 and upstream B fails. The client gets an error,
-// never a nil response, and never the empty answer.
-func TestEthGetLogs_EmptyAboveHeadWithFailedUpstream_ErrorNotNilResponse(t *testing.T) {
+// Upstream A answers [] for N+1 and upstream B fails. The client never gets a nil
+// response: it gets an answer or an error, as a numbered range at the tip does on 0.3.0.26.
+func TestEthGetLogs_NumberedAboveHeadWithFailedUpstream_NeverNilResponse(t *testing.T) {
 	endpoints := []latestRangeEndpoint{
-		{id: "rpc1", logsStatus: http.StatusOK, logsResult: `{"jsonrpc":"2.0","id":1,"result":[]}`},
+		{id: "rpc1", latest: "0x11118889", logsStatus: http.StatusOK, logsResult: emptyGetLogsAnswer},
 		{id: "rpc2", logsStatus: http.StatusInternalServerError, logsResult: `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"upstream failed"}}`},
 	}
 	send, _ := setupLatestRangeEndpoints(t, latestRangeOptions{enforce: true, warmHead: true, holdsNext: true}, endpoints)
-	_, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`, nil, nil)
+	_, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"0x11118889"}]}`, nil, nil)
 	assert.NotContains(t, body, "unexpected nil response", "a nil response must never reach the client: %s", body)
-	assert.NotContains(t, body, `"result":[]`, "the empty answer must not be final: %s", body)
-	assert.Contains(t, body, `"error"`, "the client must get an error: %s", body)
-}
-
-// The failed-forward path stores its last answer in the cache unless the
-// above-head override runs first. With empty answers cached, the second read of
-// the same range must not serve the empty answer the first read refused.
-func TestEthGetLogs_AboveHeadEmptyIsNotCached(t *testing.T) {
-	endpoints := []latestRangeEndpoint{
-		{id: "rpc1", logsStatus: http.StatusOK, logsResult: `{"jsonrpc":"2.0","id":1,"result":[]}`},
-		{id: "rpc2", logsStatus: http.StatusInternalServerError, logsResult: `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"upstream failed"}}`},
-	}
-	send, _ := setupLatestRangeEndpoints(t, latestRangeOptions{enforce: true, warmHead: true, holdsNext: true, emptyCache: true}, endpoints)
-	const request = `{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`
-	_, _, first := send(request, nil, nil)
-	assert.Contains(t, first, `"code":-32014`, "the first read must get the retryable error: %s", first)
-	_, _, second := send(request, nil, nil)
-	assert.NotContains(t, second, `"result":[]`, "the second read must not serve the refused empty answer: %s", second)
-	assert.Contains(t, second, `"code":-32014`, "the second read must get the retryable error: %s", second)
+	assert.NotContains(t, body, "-32014", "no -32014 for a numbered range at the tip: %s", body)
 }
 
 // latestOr returns the endpoint's reported latest block, or fallback when unset.
@@ -304,10 +318,14 @@ func (ep latestRangeEndpoint) latestOr(fallback string) string {
 	return ep.latest
 }
 
-// Upstream A answers [] for N+1 while B holds the block: its latest is N+1 and it
-// has the logs. The client gets B's logs, whichever upstream is tried first.
-func TestEthGetLogs_TwoUpstreams_EmptyAboveHeadFallsThroughToLogs(t *testing.T) {
-	empty := latestRangeEndpoint{id: "rpc1", logsStatus: http.StatusOK, logsResult: `{"jsonrpc":"2.0","id":1,"result":[]}`}
+// Upstream A answers [] for N+1 while its own head is N; upstream B holds the block
+// (its latest is N+1 and it has the logs). A's empty answer is not final, because A's
+// head does not reach N+1, so the client gets B's logs whichever upstream is tried
+// first. This is 0.3.0.26's answer for a numbered range at the tip. Residual, pinned
+// here: an upstream whose head evidence comes from a different backend than its
+// answer can make [] final for a block it does not hold.
+func TestEthGetLogs_TwoUpstreams_NumberedAboveHead_LogsFromHolderInEitherOrder(t *testing.T) {
+	empty := latestRangeEndpoint{id: "rpc1", logsStatus: http.StatusOK, logsResult: emptyGetLogsAnswer}
 	holder := latestRangeEndpoint{id: "rpc2", latest: "0x11118889", logsStatus: http.StatusOK, logsResult: latestRangeLogsOfNextBlock}
 	orders := map[string][]latestRangeEndpoint{
 		"empty upstream first": {empty, holder},
@@ -316,10 +334,10 @@ func TestEthGetLogs_TwoUpstreams_EmptyAboveHeadFallsThroughToLogs(t *testing.T) 
 	for name, order := range orders {
 		t.Run(name, func(t *testing.T) {
 			send, _ := setupLatestRangeEndpoints(t, latestRangeOptions{enforce: true, warmHead: true, holdsNext: true}, order)
-			status, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`, nil, nil)
+			status, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"0x11118889"}]}`, nil, nil)
 			require.Equal(t, http.StatusOK, status, "body: %s", body)
-			assert.Contains(t, body, `"transactionHash":"0xee"`, "the client must get the logs of N+1 from the upstream that holds them: %s", body)
-			assert.NotContains(t, body, `"result":[]`, "the empty answer of N+1 must not be final")
+			assert.Contains(t, body, `"transactionHash":"0xee"`, "the client must get the logs of N+1 from the holder: %s", body)
+			assert.NotContains(t, body, "-32014", "body: %s", body)
 		})
 	}
 }
