@@ -163,9 +163,10 @@ func TestValidate_GoodConfig_ReportsResourcesAndDoesNotExit(t *testing.T) {
 	require.Equal(t, 1, report.Resources.Totals.UpstreamsTotal)
 
 	require.NotEmpty(t, report.Warnings, "an unreachable upstream must produce a warning")
-	require.Contains(t, run.stdout, "redacted",
-		"the endpoint in a validate warning must show the redaction placeholder")
+	// The error cleaner may drop the endpoint's path rather than mark it, so
+	// assert the property that matters: the key never appears.
 	require.NotContains(t, run.stdout, secretKey, "validate must never print the API key")
+	require.NotContains(t, run.stdout, "/v1/", "validate must not print the endpoint path that holds the key")
 }
 
 // A config file the operator names but that does not exist is a fatal
