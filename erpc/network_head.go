@@ -1227,8 +1227,9 @@ func (n *Network) EvmAwaitRangeHolder(ctx context.Context, req *common.Normalize
 		if reached := n.reachedHead(u, 0); reached > 0 && common.EvmHeadReaches(u, reached, toBlock) {
 			return true
 		}
-		if !asked && n.headFor(tipScope{sel: sel}).Latest >= toBlock {
-			if n.holderAhead(req, u, toBlock) {
+		if h := n.headFor(tipScope{sel: sel}); !asked && max(h.Latest, h.Ceiling) >= toBlock {
+			// A "latest" range above the head is answered by the upstream that holds the block, not sent away.
+			if !req.HeadRefusal().AboveLatestRange(requestMethod(req)) && n.holderAhead(req, u, toBlock) {
 				return false
 			}
 			answer, asked, short = n.askRange(eu, toBlock), true, limit()

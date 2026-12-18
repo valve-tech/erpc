@@ -3,6 +3,7 @@ package erpc
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -53,11 +54,29 @@ type latestRangeOptions struct {
 	warmHead   bool   // the poller reports latestRangeHead; false leaves the head cold (0)
 	logsResult string // the upstream's eth_getLogs answer
 	holdsNext  bool   // the by-number probe for N+1 answers a block
+	emptyCache bool   // caches empty answers in memory, to test what the cache keeps
 }
 
-// setupLatestRange starts a server with one upstream. With warmHead the test
-// waits until the tracked head reads latestRangeHeadNumber before it returns.
+// latestRangeEndpoint is one fake upstream: its id, and its eth_getLogs HTTP status and body.
+type latestRangeEndpoint struct {
+	id         string
+	latest     string // the number its "latest" block reports; empty reports latestRangeHead
+	logsStatus int
+	logsResult string
+}
+
+// setupLatestRange starts a server with one upstream, "rpc1". With warmHead the
+// test waits until the tracked head reads latestRangeHeadNumber before it returns.
 func setupLatestRange(t *testing.T, opts latestRangeOptions) (func(string, map[string]string, map[string]string) (int, map[string]string, string), *latestRangeUpstream) {
+	t.Helper()
+	send, ups := setupLatestRangeEndpoints(t, opts, []latestRangeEndpoint{{id: "rpc1", logsStatus: http.StatusOK, logsResult: opts.logsResult}})
+	return send, ups["rpc1"]
+}
+
+// setupLatestRangeEndpoints starts a server with the given upstreams, in config
+// order. It returns each upstream's recorder by id. opts supplies the head and
+// the by-number probe, which every upstream shares.
+func setupLatestRangeEndpoints(t *testing.T, opts latestRangeOptions, endpoints []latestRangeEndpoint) (func(string, map[string]string, map[string]string) (int, map[string]string, string), map[string]*latestRangeUpstream) {
 	t.Helper()
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -66,58 +85,16 @@ func setupLatestRange(t *testing.T, opts latestRangeOptions) (func(string, map[s
 		return strings.Split(req.URL.Host, ":")[0] == "localhost"
 	})
 
-	up := &latestRangeUpstream{}
-	// Record every upstream request first; this filter never matches, so the answers below still do.
-	// The test's own request to the server also passes through gock, so each filter checks the host.
-	gock.New("http://rpc1.localhost").Post("").Persist().Filter(func(r *http.Request) bool {
-		if r.URL.Host != "rpc1.localhost" {
-			return false
-		}
-		up.record(util.SafeReadBody(r))
-		return false
-	}).Reply(500)
-	if opts.warmHead {
-		gock.New("http://rpc1.localhost").Post("").Persist().Filter(func(r *http.Request) bool {
-			if r.URL.Host != "rpc1.localhost" {
-				return false
-			}
-			body := util.SafeReadBody(r)
-			return strings.Contains(body, "eth_getBlockByNumber") && (strings.Contains(body, "latest") || strings.Contains(body, `"`+latestRangeHead+`"`))
-		}).Reply(200).JSON([]byte(hashedLatestBody(latestRangeHead)))
-	}
-	gock.New("http://rpc1.localhost").Post("").Persist().Filter(func(r *http.Request) bool {
-		if r.URL.Host != "rpc1.localhost" {
-			return false
-		}
-		body := util.SafeReadBody(r)
-		return strings.Contains(body, "eth_getBlockByNumber") && (strings.Contains(body, "finalized") || strings.Contains(body, `"0x11117777"`))
-	}).Reply(200).JSON([]byte(`{"result":{"number":"0x11117777","timestamp":"0x6702a8e0"}}`))
-	gock.New("http://rpc1.localhost").Post("").Persist().Filter(func(r *http.Request) bool {
-		if r.URL.Host != "rpc1.localhost" {
-			return false
-		}
-		return strings.Contains(util.SafeReadBody(r), "eth_chainId")
-	}).Reply(200).JSON([]byte(`{"result":"0x7b"}`))
-	gock.New("http://rpc1.localhost").Post("").Persist().Filter(func(r *http.Request) bool {
-		if r.URL.Host != "rpc1.localhost" {
-			return false
-		}
-		return strings.Contains(util.SafeReadBody(r), "eth_syncing")
-	}).Reply(200).JSON([]byte(`{"result":false}`))
-	gock.New("http://rpc1.localhost").Post("").Persist().Filter(func(r *http.Request) bool {
-		if r.URL.Host != "rpc1.localhost" {
-			return false
-		}
-		return strings.Contains(util.SafeReadBody(r), "eth_getLogs")
-	}).Reply(200).JSON([]byte(opts.logsResult))
-	if opts.holdsNext {
-		gock.New("http://rpc1.localhost").Post("").Persist().Filter(func(r *http.Request) bool {
-			if r.URL.Host != "rpc1.localhost" {
-				return false
-			}
-			body := util.SafeReadBody(r)
-			return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, "0x11118889")
-		}).Reply(200).JSON([]byte(`{"result":{"number":"0x11118889","hash":"0x` + strings.Repeat("ab", 32) + `","parentHash":"0x` + strings.Repeat("cd", 32) + `","timestamp":"0x6702a8f0"}}`))
+	ups := map[string]*latestRangeUpstream{}
+	var upstreams []*common.UpstreamConfig
+	for _, ep := range endpoints {
+		ups[ep.id] = registerLatestRangeUpstream(ep, opts)
+		upstreams = append(upstreams, &common.UpstreamConfig{
+			Id:       ep.id,
+			Type:     common.UpstreamTypeEvm,
+			Endpoint: "http://" + ep.id + ".localhost",
+			Evm:      &common.EvmUpstreamConfig{ChainId: 123},
+		})
 	}
 
 	cfg := &common.Config{
@@ -131,14 +108,19 @@ func setupLatestRange(t *testing.T, opts latestRangeOptions) (func(string, map[s
 					Integrity: &common.EvmIntegrityConfig{EnforceGetLogsBlockRange: util.BoolPtr(opts.enforce)},
 				},
 			}},
-			Upstreams: []*common.UpstreamConfig{{
-				Id:       "rpc1",
-				Type:     common.UpstreamTypeEvm,
-				Endpoint: "http://rpc1.localhost",
-				Evm:      &common.EvmUpstreamConfig{ChainId: 123},
-			}},
+			Upstreams: upstreams,
 		}},
 		RateLimiters: &common.RateLimiterConfig{},
+	}
+	if opts.emptyCache {
+		cfg.Database = &common.DatabaseConfig{EvmJsonRpcCache: &common.CacheConfig{
+			Connectors: []*common.ConnectorConfig{{Id: "memory", Driver: common.DriverMemory, Memory: &common.MemoryConnectorConfig{MaxItems: 100000, MaxTotalSize: "1GB"}}},
+			Policies: []*common.CachePolicyConfig{{
+				Network: "*", Method: "*", Connector: "memory", Empty: common.CacheEmptyBehaviorAllow,
+				Finality: common.DataFinalityStateRealtime,
+				TTL:      common.FixedDuration(5 * time.Minute),
+			}},
+		}}
 	}
 	send, _, _, shutdown, erpcInstance := createServerTestFixtures(cfg, t)
 	t.Cleanup(shutdown)
@@ -149,10 +131,62 @@ func setupLatestRange(t *testing.T, opts latestRangeOptions) (func(string, map[s
 	if opts.warmHead {
 		// The view forms from hashed polls, as the interpolation tests warm it.
 		require.Eventually(t, func() bool {
-			return servedHead(ntw, context.Background()).Latest == latestRangeHeadNumber
+			return servedHead(ntw, context.Background()).Latest >= latestRangeHeadNumber
 		}, 5*time.Second, 20*time.Millisecond, "the served head must read %s", latestRangeHead)
+		// Each upstream's own head must be warm too: an upstream with a cold head is not asked for N+1.
+		for _, ep := range endpoints {
+			want, err := strconv.ParseInt(ep.latestOr(latestRangeHead), 0, 64)
+			require.NoError(t, err)
+			for _, u := range ntw.upstreamsRegistry.GetNetworkUpstreams(context.Background(), ntw.networkId) {
+				if u.Id() != ep.id {
+					continue
+				}
+				require.Eventually(t, func() bool {
+					return u.EvmStatePoller().LatestBlock() == want
+				}, 5*time.Second, 20*time.Millisecond, "upstream %s must report %d", u.Id(), want)
+			}
+		}
 	}
-	return send, up
+	return send, ups
+}
+
+// mockLatestRangeRequest answers, persistently, each request to the upstream's
+// host whose body matches. The host check keeps the test's own request to the
+// server (which also passes through gock) out of the mock.
+func mockLatestRangeRequest(host string, match func(body string) bool, status int, reply string) {
+	gock.New("http://" + host).Post("").Persist().Filter(func(r *http.Request) bool {
+		return r.URL.Host == host && match(util.SafeReadBody(r))
+	}).Reply(status).JSON([]byte(reply))
+}
+
+// registerLatestRangeUpstream fakes one upstream's RPC methods and returns its recorder.
+func registerLatestRangeUpstream(ep latestRangeEndpoint, opts latestRangeOptions) *latestRangeUpstream {
+	host := ep.id + ".localhost"
+	up := &latestRangeUpstream{}
+	// Recording never matches (the filter returns false), so the mocks below still answer.
+	gock.New("http://" + host).Post("").Persist().Filter(func(r *http.Request) bool {
+		if r.URL.Host == host {
+			up.record(util.SafeReadBody(r))
+		}
+		return false
+	}).Reply(500)
+	if opts.warmHead {
+		mockLatestRangeRequest(host, func(body string) bool {
+			return strings.Contains(body, "eth_getBlockByNumber") && (strings.Contains(body, "latest") || strings.Contains(body, `"`+latestRangeHead+`"`))
+		}, http.StatusOK, hashedLatestBody(ep.latestOr(latestRangeHead)))
+	}
+	mockLatestRangeRequest(host, func(body string) bool {
+		return strings.Contains(body, "eth_getBlockByNumber") && (strings.Contains(body, "finalized") || strings.Contains(body, `"0x11117777"`))
+	}, http.StatusOK, `{"result":{"number":"0x11117777","timestamp":"0x6702a8e0"}}`)
+	mockLatestRangeRequest(host, func(body string) bool { return strings.Contains(body, "eth_chainId") }, http.StatusOK, `{"result":"0x7b"}`)
+	mockLatestRangeRequest(host, func(body string) bool { return strings.Contains(body, "eth_syncing") }, http.StatusOK, `{"result":false}`)
+	mockLatestRangeRequest(host, func(body string) bool { return strings.Contains(body, "eth_getLogs") }, ep.logsStatus, ep.logsResult)
+	if opts.holdsNext {
+		mockLatestRangeRequest(host, func(body string) bool {
+			return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, "0x11118889")
+		}, http.StatusOK, `{"result":{"number":"0x11118889","hash":"0x`+strings.Repeat("ab", 32)+`","parentHash":"0x`+strings.Repeat("cd", 32)+`","timestamp":"0x6702a8f0"}}`)
+	}
+	return up
 }
 
 // The caught-up indexer: one block past the warm tracked head, toBlock "latest".
@@ -206,6 +240,7 @@ func TestEthGetLogs_LatestAheadOfHead_EmptyAnswerIsNotFinal(t *testing.T) {
 
 	_, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`, nil, nil)
 	require.NotEmpty(t, up.logsCalls(), "the upstream must be asked")
+	assert.Contains(t, body, `"code":-32014`, "an empty answer for N+1 must be the retryable -32014 error: %s", body)
 	assert.NotContains(t, body, `"result":[]`, "an empty answer for N+1 must not reach the client as final")
 }
 
@@ -223,6 +258,68 @@ func TestEthGetLogs_OtherForms_Unchanged(t *testing.T) {
 			calls := up.logsCalls()
 			require.NotEmpty(t, calls)
 			assert.Contains(t, calls[0], tc.wantSent)
+		})
+	}
+}
+
+// A log of N+1, the answer an upstream that holds the block gives.
+const latestRangeLogsOfNextBlock = `{"jsonrpc":"2.0","id":1,"result":[{"blockNumber":"0x11118889","logIndex":"0x0","transactionHash":"0x` + "ee" + `"}]}`
+
+// Upstream A answers [] for N+1 and upstream B fails. The client gets an error,
+// never a nil response, and never the empty answer.
+func TestEthGetLogs_EmptyAboveHeadWithFailedUpstream_ErrorNotNilResponse(t *testing.T) {
+	endpoints := []latestRangeEndpoint{
+		{id: "rpc1", logsStatus: http.StatusOK, logsResult: `{"jsonrpc":"2.0","id":1,"result":[]}`},
+		{id: "rpc2", logsStatus: http.StatusInternalServerError, logsResult: `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"upstream failed"}}`},
+	}
+	send, _ := setupLatestRangeEndpoints(t, latestRangeOptions{enforce: true, warmHead: true, holdsNext: true}, endpoints)
+	_, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`, nil, nil)
+	assert.NotContains(t, body, "unexpected nil response", "a nil response must never reach the client: %s", body)
+	assert.NotContains(t, body, `"result":[]`, "the empty answer must not be final: %s", body)
+	assert.Contains(t, body, `"error"`, "the client must get an error: %s", body)
+}
+
+// The failed-forward path stores its last answer in the cache unless the
+// above-head override runs first. With empty answers cached, the second read of
+// the same range must not serve the empty answer the first read refused.
+func TestEthGetLogs_AboveHeadEmptyIsNotCached(t *testing.T) {
+	endpoints := []latestRangeEndpoint{
+		{id: "rpc1", logsStatus: http.StatusOK, logsResult: `{"jsonrpc":"2.0","id":1,"result":[]}`},
+		{id: "rpc2", logsStatus: http.StatusInternalServerError, logsResult: `{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"upstream failed"}}`},
+	}
+	send, _ := setupLatestRangeEndpoints(t, latestRangeOptions{enforce: true, warmHead: true, holdsNext: true, emptyCache: true}, endpoints)
+	const request = `{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`
+	_, _, first := send(request, nil, nil)
+	assert.Contains(t, first, `"code":-32014`, "the first read must get the retryable error: %s", first)
+	_, _, second := send(request, nil, nil)
+	assert.NotContains(t, second, `"result":[]`, "the second read must not serve the refused empty answer: %s", second)
+	assert.Contains(t, second, `"code":-32014`, "the second read must get the retryable error: %s", second)
+}
+
+// latestOr returns the endpoint's reported latest block, or fallback when unset.
+func (ep latestRangeEndpoint) latestOr(fallback string) string {
+	if ep.latest == "" {
+		return fallback
+	}
+	return ep.latest
+}
+
+// Upstream A answers [] for N+1 while B holds the block: its latest is N+1 and it
+// has the logs. The client gets B's logs, whichever upstream is tried first.
+func TestEthGetLogs_TwoUpstreams_EmptyAboveHeadFallsThroughToLogs(t *testing.T) {
+	empty := latestRangeEndpoint{id: "rpc1", logsStatus: http.StatusOK, logsResult: `{"jsonrpc":"2.0","id":1,"result":[]}`}
+	holder := latestRangeEndpoint{id: "rpc2", latest: "0x11118889", logsStatus: http.StatusOK, logsResult: latestRangeLogsOfNextBlock}
+	orders := map[string][]latestRangeEndpoint{
+		"empty upstream first": {empty, holder},
+		"logs upstream first":  {holder, empty},
+	}
+	for name, order := range orders {
+		t.Run(name, func(t *testing.T) {
+			send, _ := setupLatestRangeEndpoints(t, latestRangeOptions{enforce: true, warmHead: true, holdsNext: true}, order)
+			status, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`, nil, nil)
+			require.Equal(t, http.StatusOK, status, "body: %s", body)
+			assert.Contains(t, body, `"transactionHash":"0xee"`, "the client must get the logs of N+1 from the upstream that holds them: %s", body)
+			assert.NotContains(t, body, `"result":[]`, "the empty answer of N+1 must not be final")
 		})
 	}
 }
