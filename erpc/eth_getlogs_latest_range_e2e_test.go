@@ -323,3 +323,17 @@ func TestEthGetLogs_TwoUpstreams_EmptyAboveHeadFallsThroughToLogs(t *testing.T) 
 		})
 	}
 }
+
+// A node already at N+1 answers at once: the request is routed to it, and the
+// client does not wait out a freshness window for the other, cold node first.
+func TestEthGetLogs_NodeAtNextBlockIsServedWithoutWait(t *testing.T) {
+	cold := latestRangeEndpoint{id: "rpc1", logsStatus: http.StatusOK, logsResult: `{"jsonrpc":"2.0","id":1,"result":[]}`}
+	holder := latestRangeEndpoint{id: "rpc2", latest: "0x11118889", logsStatus: http.StatusOK, logsResult: latestRangeLogsOfNextBlock}
+	send, _ := setupLatestRangeEndpoints(t, latestRangeOptions{enforce: true, warmHead: true, holdsNext: true}, []latestRangeEndpoint{cold, holder})
+	start := time.Now()
+	status, _, body := send(`{"jsonrpc":"2.0","id":1,"method":"eth_getLogs","params":[{"fromBlock":"0x11118889","toBlock":"latest"}]}`, nil, nil)
+	elapsed := time.Since(start)
+	require.Equal(t, http.StatusOK, status, "body: %s", body)
+	assert.Contains(t, body, `"transactionHash":"0xee"`, "the holder's logs must be served: %s", body)
+	assert.Less(t, elapsed, time.Second, "a node already at N+1 must answer without the freshness wait")
+}
