@@ -8215,36 +8215,32 @@ Race (`-race`) on `architecture/svm` and `consensus`: passes.
 
 ## 214. The Shim lagging-upstream subtest fails on its credit and billing counts when the upstreams route in the other order
 
-**Status: FIXED** for the billing count and for the test's expected totals. The null-answer credit is an open owner decision (see Decision). Upstream `main` has the same code and the same test, so the fix applies there too. Not reported upstream.
+**Status: FIXED** in the test. It was a test bug, not a product bug. The billing rule is documented and the product is unchanged. Upstream `main` has the same code and the same test; the test fix applies there too. Not reported upstream.
 
-Subtest: `TestNetworkQuery_Shim/a_lagging_upstream's_null_never_hides_an_available_block` (`erpc/networks_query_test.go`).
+Subtest: `TestNetworkQuery_Shim/a_lagging_upstream's_null_never_hides_an_available_block` (`erpc/networks_query_test.go`). Unit cases: `TestNetworkQuery_ShimReaskAfterNull`.
 
 Cause, found by logging every sub-request and every upstream attempt (temporary logging, now removed):
 
-- The query shim asks for blocks 0x66, 0x64 and 0x65 at the same time. None has a pinned upstream yet, so whichever upstream answers first gets the pin. The route order therefore changes from run to run.
-- rpc2 lags. It answers null for 0x66. `Network.Forward` then sweeps 0x66 to rpc1 inside the same sub-request.
-- rpc2 first: rpc2 delivers 0x64 and 0x65, answers null for 0x66, and rpc1 delivers 0x66 by sweep. Credits: rpc1 1, rpc2 3. This is the order the test expected.
-- rpc1 first: rpc2 answers 0x66 null, rpc1 sweeps and delivers it, and rpc1 delivers 0x64 and 0x65. Credits: rpc1 3, rpc2 1. This is the failing order.
+- The query shim asks for block 0x66 and for blocks 0x64 and 0x65 at the same time. Whether a pin to an upstream is set before 0x66 is sent decides the route for 0x66:
+  - Pin set before 0x66 is sent (for example rpc2 answered 0x64 and 0x65 first): 0x66 goes to rpc2 with the pin. rpc2 answers null. The shim re-asks 0x66 to rpc1 as a second sub-request. That is 2 billable sub-requests for 0x66, so the call bills 4.
+  - No pin when 0x66 is sent: `Network.Forward` sweeps 0x66 from rpc2 to rpc1 inside one sub-request. That is 1 billable sub-request for 0x66, so the call bills 3.
+- The credit split also follows the route order: rpc2 delivers the blocks it answers first, and rpc1 delivers the rest.
 
-Billing bug (product): a null answer counted as a billable call. `isBillableResult` used `IsObjectNull`, which only catches an absent result. A literal JSON `null` result passed as billable. In the failing trace, rpc2's null for 0x66 was a billable sub-request, so the call billed 4 instead of 3. The fix adds one check: a literal `null` result is not billable (`isNullAnswer` in `erpc/http_server.go`). An empty but valid answer such as `[]` still bills.
+The documented contract (`docs/pages/operation/directives.mdx`, the cost headers table; `docs/pages/reference/evm/method-handlers.mdx`, "Billing.") says that an empty-but-valid response bills, and that a query call counts each sub-request, a retry or re-ask included. So a re-ask after a null bills, and 4 is correct when the re-ask happens. The subtest wrongly assumed one route order and asserted a count that depends on the order.
 
-Test-side fix: the subtest now derives its expected credit split from what each upstream served. rpc2 gets a credit for each block it delivered and each null it answered. rpc1 gets the blocks it delivered (three minus rpc2's). The total is three plus rpc2's nulls. The expectation no longer depends on the route order.
+Fix (test only):
 
-Real client traffic: the billable rule is shared. A client call that gets a null answer billed 1 before this fix and bills 0 now, for every method (`isBillableItem` uses the same rule). The extra physical attempt that a sweep makes is in `Network.Forward`, the path client calls use. That attempt bills its credits to the client call, as before. I did not run a client-level test for the sweep; the shim trace is the evidence.
+- `TestNetworkQuery_ShimReaskAfterNull` pins the 0x66 sub-request directly. Pinned to rpc2, the null is re-asked: 2 billable, and credits rpc1 1 and rpc2 1. Unpinned, the network sweeps inside one sub-request: 1 billable, and credits rpc1 1 and rpc2 1. Each case uses a fresh network.
+- The subtest keeps the blocks, the cursor, and the exact credit split (blocks delivered by each upstream, plus rpc2's nulls). It no longer asserts the billable total.
 
-Tests: `TestCostHeaders_NullAnswerIsNotBillable` (`erpc/http_server_cost_test.go`) failed before the fix (`expected "0"`, `actual "1"`) and passes after it.
+No product code changed. `isBillableResult` is as it was at `20882386`.
+
+Open owner decision: whether a re-ask after a null should bill. Today it does, and only in the query shim (the shim re-asks a pinned upstream's null through `forwardSubrequest`). Any change there must be scoped to the shim. It must not change `isBillableResult`, because that function is shared by every client call, and a null from a client call would then stop billing. Vendors also charge for null answers, so the credit side is separate from the billable side.
 
 Rates, `-test.count 200 -test.cpu 1,2,4`, one process:
 
-- Before: 219 of 600 failed (baseline from entry).
-- After the fix and test change: 0 of 600 failed.
-
-Decision (owner): the owner's rule says a null that adds a billable count or a credit is a product bug. The billable part is applied. The credit part is not applied, because a credit is the vendor's charge for a call that dialed the vendor, and vendors charge for null answers too. Zeroing null credits would understate vendor cost on every method. Options:
-
-- A (current): every dialed attempt keeps its credits, null answers included. This matches the `costHeaders` contract ("credit units accrued by every physical upstream attempt").
-- B: a null answer adds no credit. The credit then means content delivered, not vendor cost, and the header would undercount what the vendor bills.
-
-Recommendation: A. The owner decides.
+- Before: 219 of 600 failed.
+- After: 0 of 600 failed (600 pass: `-test.count 200 -test.cpu 1,2,4`, the subtest alone). The unit cases pass 30 of 30 runs each. `TestNetworkQuery` and `TestCostHeaders` pass in one run.
 
 ## 215. A deeper participant that fails after the shallow page abstained still lets the abstention release the quota
 

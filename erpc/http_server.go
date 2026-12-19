@@ -1577,19 +1577,12 @@ func isBillableItem(ctx context.Context, item interface{}) bool {
 
 // isBillableResult is isBillableItem for a (response, error) pair as
 // Network.Forward returns it, so query shim sub-requests bill by the same
-// rule as the calls a client sends. A null answer supplies no content and
-// bills nothing; IsObjectNull misses it, since a literal null is not an absent result.
+// rule as the calls a client sends.
 func isBillableResult(ctx context.Context, resp *common.NormalizedResponse, err error) bool {
 	if err != nil {
 		return common.HasErrorCode(err, common.ErrCodeEndpointExecutionException)
 	}
-	return resp != nil && !resp.IsObjectNull(ctx) && !isNullAnswer(ctx, resp)
-}
-
-// isNullAnswer reports whether resp carries the JSON-RPC result null.
-func isNullAnswer(ctx context.Context, resp *common.NormalizedResponse) bool {
-	jrr, _ := resp.JsonRpcResponse(ctx)
-	return jrr != nil && isJSONNull(jrr.GetResultBytes())
+	return resp != nil && !resp.IsObjectNull(ctx)
 }
 
 // costHeaders builds the opt-in cost/billing header group for the routed

@@ -605,28 +605,7 @@ func TestNetworkQuery_Shim(t *testing.T) {
 	t.Run("a lagging upstream's null never hides an available block", func(t *testing.T) {
 		// rpc2 is selected first and lags: it answers null for 0x66, which
 		// rpc1 has. The page asks the other upstream and completes.
-		var lagged, deliveredByLagging atomic.Int32
-		for n := uint64(qtFirstNo - 1); n <= 0x66; n++ {
-			ref := fmt.Sprintf(`"0x%x"`, n)
-			var block interface{} = qtBlock(n)
-			if n == 0x66 {
-				block = nil
-			}
-			gock.New("http://rpc2.localhost").Post("").Persist().
-				Filter(func(r *http.Request) bool {
-					body := util.SafeReadBody(r)
-					if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, ref) {
-						return false
-					}
-					if block == nil {
-						lagged.Add(1)
-					} else {
-						deliveredByLagging.Add(1)
-					}
-					return true
-				}).
-				Reply(200).JSON(qtReply(block))
-		}
+		counts := registerLaggingRpc2()
 		lagging := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil, "rpc2", "rpc1")
 
 		req := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[{"fromBlock":"0x64","toBlock":"0x66","fields":{"blocks":["number","hash"]}}]}`))
@@ -638,26 +617,102 @@ func TestNetworkQuery_Shim(t *testing.T) {
 		require.NoError(t, sonic.Unmarshal(jrr.GetResultBytes(), &result))
 		assert.Equal(t, []interface{}{"0x64", "0x65", "0x66"}, qtField(qtData(result, "blocks"), "number"))
 		assert.Equal(t, map[string]interface{}{"number": "0x66", "hash": qtHash(0x66), "parentHash": qtHash(0x65)}, result["cursorBlock"])
-		assert.Positive(t, lagged.Load(), "rpc2 must have been asked for 0x66 and answered null")
+		nulls, delivered := int(counts.nulls.Load()), int(counts.delivered.Load())
+		assert.Positive(t, nulls, "rpc2 must have been asked for 0x66 and answered null")
 
-		// The call is one call, and its own attempt log stays empty: the
-		// sub-requests keep theirs.
+		// Each block is delivered by one upstream and each null is a physical
+		// attempt, so the credits follow what each upstream served. Which
+		// upstream serves 0x64 and 0x65 depends on the route order, so the
+		// split does too. The billable total is not asserted here: it is 4 when
+		// the pin to rpc2 is set before 0x66 is sent and 3 when it is not;
+		// TestNetworkQuery_ShimReaskAfterNull covers both.
+		const blocksDelivered = 3
 		h := (&HttpServer{serverCfg: &common.ServerConfig{CostHeaders: util.BoolPtr(true)}}).costHeaders(ctx, []interface{}{resp})
 		assert.Equal(t, "1", h.Get("X-ERPC-Calls"))
 		assert.Equal(t, "eth_queryBlocks", h.Get("X-ERPC-Methods"))
-		// Three sub-requests (0x64, 0x65 and 0x66) each deliver one block, so
-		// they bill three units. Which upstream delivers a block depends on the
-		// route order, so the credit split follows what each upstream served:
-		// rpc2 gets a credit per block it delivered and per null it answered
-		// (every physical attempt bills), and rpc1 gets the blocks it delivered.
-		const blocksDelivered = 3
-		servedByRpc2 := int(deliveredByLagging.Load())
-		nullsByRpc2 := int(lagged.Load())
-		assert.Equal(t, fmt.Sprintf("%d", blocksDelivered), h.Get("X-ERPC-Billable"))
-		assert.Equal(t, fmt.Sprintf("unknown-rpc1.localhost:eth_getBlockByNumber=%d;unknown-rpc2.localhost:eth_getBlockByNumber=%d", blocksDelivered-servedByRpc2, servedByRpc2+nullsByRpc2), h.Get("X-ERPC-Credits"))
-		assert.Equal(t, fmt.Sprintf("%d", blocksDelivered+nullsByRpc2), h.Get("X-ERPC-Credits-Total"))
+		assert.Equal(t, fmt.Sprintf("unknown-rpc1.localhost:eth_getBlockByNumber=%d;unknown-rpc2.localhost:eth_getBlockByNumber=%d", blocksDelivered-delivered, delivered+nulls), h.Get("X-ERPC-Credits"))
+		assert.Equal(t, fmt.Sprintf("%d", blocksDelivered+nulls), h.Get("X-ERPC-Credits-Total"))
 		assert.Empty(t, req.ExecState().UpstreamAttemptLog())
 	})
+}
+
+// laggingRpc2Counts counts what rpc2 served for the lagging subtests.
+type laggingRpc2Counts struct {
+	nulls, delivered atomic.Int32
+}
+
+// registerLaggingRpc2 makes rpc2 lag: it answers null for 0x66 and serves
+// the other blocks. It returns counts of the null and content answers it gave.
+func registerLaggingRpc2() *laggingRpc2Counts {
+	counts := &laggingRpc2Counts{}
+	for n := uint64(qtFirstNo - 1); n <= 0x66; n++ {
+		ref := fmt.Sprintf(`"0x%x"`, n)
+		var block interface{} = qtBlock(n)
+		if n == 0x66 {
+			block = nil
+		}
+		gock.New("http://rpc2.localhost").Post("").Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, ref) {
+					return false
+				}
+				if block == nil {
+					counts.nulls.Add(1)
+				} else {
+					counts.delivered.Add(1)
+				}
+				return true
+			}).
+			Reply(200).JSON(qtReply(block))
+	}
+	return counts
+}
+
+// TestNetworkQuery_ShimReaskAfterNull pins the shim's 0x66 sub-request two
+// ways, so the billable count is exact for each: pinned to rpc2, the null is
+// re-asked to rpc1 (2 billable); unpinned, the network sweeps 0x66 to rpc1
+// inside one sub-request (1 billable). Each case uses a fresh network so the
+// health of earlier routing cannot change which upstream is asked first.
+func TestNetworkQuery_ShimReaskAfterNull(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	mockQueryChain(time.Second)
+	registerLaggingRpc2()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cases := []struct {
+		name     string
+		pin      string
+		billable int
+	}{
+		{name: "pinned to rpc2: the null is re-asked", pin: "rpc2", billable: 2},
+		{name: "unpinned: the network sweeps inside one sub-request", pin: "", billable: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ntw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil, "rpc2", "rpc1")
+			parent := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[]}`))
+			qe := NewEvmQueryExecutor(ntw, &log.Logger)
+			qe.parent = parent
+			pg := &shimPageState{pinned: tc.pin}
+
+			result, err := qe.forwardSubrequest(ctx, pg, "eth_getBlockByNumber", []interface{}{hexQuantity(0x66), false})
+			require.NoError(t, err)
+			var block map[string]interface{}
+			require.NoError(t, sonic.Unmarshal(result, &block))
+			assert.Equal(t, "0x66", block["number"], "the block is delivered, not the null")
+
+			assert.Equal(t, tc.billable, parent.ExecState().SubrequestBillable())
+			assert.Equal(t, map[string]int64{
+				"unknown-rpc1.localhost:eth_getBlockByNumber": 1,
+				"unknown-rpc2.localhost:eth_getBlockByNumber": 1,
+			}, parent.ExecState().SubrequestCredits())
+		})
+	}
 }
 
 func TestNetworkQuery_ShimLimits(t *testing.T) {
