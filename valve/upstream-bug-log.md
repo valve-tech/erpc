@@ -8313,3 +8313,21 @@ and the cov poller tests.
 
 Not run here: the `data` tests backed by containers (DynamoDB, Postgres, and real Redis) need
 Docker, which this machine does not run. The rest of `data` passes with them skipped.
+
+## 218. `TestAdminApi_ApiKeyLifecycle` gets 404 on its first network call when `rpc1` does not register within 30 s
+
+**Status:** open. Not fixed. Upstream `main` has the same code: `upstream/registry.go` returns `NewErrNetworkNotSupported` on the same two paths, and `erpc/admin_api_test.go` has the same test.
+
+Symptom: the consumer request on `key-6` (`erpc/admin_api_test.go:214`) returns 404, and so do the memory-key request (`:218`) and the updated-key request (`:252`). The 404 is `network 'evm:123' is not supported`. Each failing iteration takes about 31 s, which is the registry's 30 s wait, and then returns the 404.
+
+Rate: 2 failing iterations in 80 at `-test.cpu 4` with two copies running at once (`-test.count 40` each), with debug logging on. The original report counted 7 in 600 at the same settings.
+
+What is established:
+
+- Registry state at the 404: no task is listed (`RangeTaskStates` is empty) and `upstreams=0`. The "all providers terminal" test is true because no provider task exists at that moment.
+- `rpc1`'s own `eth_chainId` probe succeeds in the failing iteration (`err=nil`, chain 123). The probe repeats about every 2.5 s, so `rpc1` bootstrap keeps retrying after a success. Something after the chain ID step fails or is dropped, and `rpc1` never enters `networkUpstreams`. Not yet identified.
+- The chain 123 public list adds a second provider. Its upstream (`public-evm:123-https://rpc.fusespark.io`) sends real requests, and gock refuses them with `gock: cannot match any request`. Each failing iteration logs about 49 of these. This is a fixture gap: the test does not mock that host. It is not the 404 cause on its own, because the same host is also in passing iterations.
+
+Mock or product: not decided. The gock state is not shared across processes, and the mock for `rpc1` answers `eth_chainId` correctly. The remaining question is why a successful `rpc1` bootstrap does not register.
+
+Next step: log each step after `detectFeatures` for `rpc1` in a failing iteration, then decide. If a configured network that is still starting answers 404 for the whole wait, the message reads as permanent. That is a product question, and it is not changed here.
