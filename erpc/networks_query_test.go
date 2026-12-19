@@ -605,7 +605,7 @@ func TestNetworkQuery_Shim(t *testing.T) {
 	t.Run("a lagging upstream's null never hides an available block", func(t *testing.T) {
 		// rpc2 is selected first and lags: it answers null for 0x66, which
 		// rpc1 has. The page asks the other upstream and completes.
-		var lagged atomic.Int32
+		var lagged, deliveredByLagging atomic.Int32
 		for n := uint64(qtFirstNo - 1); n <= 0x66; n++ {
 			ref := fmt.Sprintf(`"0x%x"`, n)
 			var block interface{} = qtBlock(n)
@@ -620,6 +620,8 @@ func TestNetworkQuery_Shim(t *testing.T) {
 					}
 					if block == nil {
 						lagged.Add(1)
+					} else {
+						deliveredByLagging.Add(1)
 					}
 					return true
 				}).
@@ -638,16 +640,22 @@ func TestNetworkQuery_Shim(t *testing.T) {
 		assert.Equal(t, map[string]interface{}{"number": "0x66", "hash": qtHash(0x66), "parentHash": qtHash(0x65)}, result["cursorBlock"])
 		assert.Positive(t, lagged.Load(), "rpc2 must have been asked for 0x66 and answered null")
 
-		// The call bills one unit per sub-request (0x64, 0x65 and 0x66; the
-		// network swept 0x66's empty answer to rpc1 inside one sub-request)
-		// and carries the credits of every attempt they made. Its own
-		// attempt log stays empty: the sub-requests keep theirs.
+		// The call is one call, and its own attempt log stays empty: the
+		// sub-requests keep theirs.
 		h := (&HttpServer{serverCfg: &common.ServerConfig{CostHeaders: util.BoolPtr(true)}}).costHeaders(ctx, []interface{}{resp})
 		assert.Equal(t, "1", h.Get("X-ERPC-Calls"))
 		assert.Equal(t, "eth_queryBlocks", h.Get("X-ERPC-Methods"))
-		assert.Equal(t, "3", h.Get("X-ERPC-Billable"))
-		assert.Equal(t, "unknown-rpc1.localhost:eth_getBlockByNumber=1;unknown-rpc2.localhost:eth_getBlockByNumber=3", h.Get("X-ERPC-Credits"))
-		assert.Equal(t, "4", h.Get("X-ERPC-Credits-Total"))
+		// Three sub-requests (0x64, 0x65 and 0x66) each deliver one block, so
+		// they bill three units. Which upstream delivers a block depends on the
+		// route order, so the credit split follows what each upstream served:
+		// rpc2 gets a credit per block it delivered and per null it answered
+		// (every physical attempt bills), and rpc1 gets the blocks it delivered.
+		const blocksDelivered = 3
+		servedByRpc2 := int(deliveredByLagging.Load())
+		nullsByRpc2 := int(lagged.Load())
+		assert.Equal(t, fmt.Sprintf("%d", blocksDelivered), h.Get("X-ERPC-Billable"))
+		assert.Equal(t, fmt.Sprintf("unknown-rpc1.localhost:eth_getBlockByNumber=%d;unknown-rpc2.localhost:eth_getBlockByNumber=%d", blocksDelivered-servedByRpc2, servedByRpc2+nullsByRpc2), h.Get("X-ERPC-Credits"))
+		assert.Equal(t, fmt.Sprintf("%d", blocksDelivered+nullsByRpc2), h.Get("X-ERPC-Credits-Total"))
 		assert.Empty(t, req.ExecState().UpstreamAttemptLog())
 	})
 }

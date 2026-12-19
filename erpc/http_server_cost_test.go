@@ -215,3 +215,26 @@ func TestCostHeaders_NetworkOmittedWhenBatchDisagrees(t *testing.T) {
 	assert.Empty(t, h.Get("X-ERPC-Finality"), "a batch of mixed finality has no single value")
 	assert.Equal(t, "2", h.Get("X-ERPC-Calls"))
 }
+
+// A null answer supplies no content, so it is not a billable call. An empty
+// but valid answer ([]) still bills: only the literal null is excluded.
+func TestCostHeaders_NullAnswerIsNotBillable(t *testing.T) {
+	enabled := true
+	s := costTestServer(&common.ServerConfig{CostHeaders: &enabled})
+	answer := func(result interface{}) *common.NormalizedResponse {
+		req := common.NewNormalizedRequest([]byte(
+			`{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x66",false]}`,
+		))
+		jrr, err := common.NewJsonRpcResponse(1, result, nil)
+		require.NoError(t, err)
+		return common.NewNormalizedResponse().WithJsonRpcResponse(jrr).WithRequest(req)
+	}
+
+	nullHeaders := httptest.NewRecorder()
+	s.writeCostHeaders(context.Background(), nullHeaders, []interface{}{answer(nil)})
+	assert.Equal(t, "0", nullHeaders.Header().Get("X-ERPC-Billable"), "null answer")
+
+	emptyHeaders := httptest.NewRecorder()
+	s.writeCostHeaders(context.Background(), emptyHeaders, []interface{}{answer([]interface{}{})})
+	assert.Equal(t, "1", emptyHeaders.Header().Get("X-ERPC-Billable"), "empty but valid answer")
+}

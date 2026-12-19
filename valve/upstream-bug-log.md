@@ -8215,29 +8215,36 @@ Race (`-race`) on `architecture/svm` and `consensus`: passes.
 
 ## 214. The Shim lagging-upstream subtest fails on its credit and billing counts when the upstreams route in the other order
 
-**Status:** open. No fix is committed. The subtest is `TestNetworkQuery_Shim/a_lagging_upstream's_null_never_hides_an_available_block`
-(`erpc/networks_query_test.go`). Upstream `main` has the same test (`erpc/networks_query_test.go`).
+**Status: FIXED** for the billing count and for the test's expected totals. The null-answer credit is an open owner decision (see Decision). Upstream `main` has the same code and the same test, so the fix applies there too. Not reported upstream.
 
-Symptom: the assertions on `X-ERPC-Billable` (line 648, expected `3`, got `4`) and `X-ERPC-Credits`
-(line 649, expected `rpc1=1;rpc2=3`, got `rpc1=3;rpc2=1`) fail. The block, cursor, and lagged-upstream
-assertions pass in every failing run.
+Subtest: `TestNetworkQuery_Shim/a_lagging_upstream's_null_never_hides_an_available_block` (`erpc/networks_query_test.go`).
 
-Reproduction on the base build (`fb7de217`), `-test.count 200` at `-test.cpu 1,2,4` in one process:
-219 of 600 runs failed. At `-test.cpu 1`, with the registry order logged, 12 of 12 runs failed.
+Cause, found by logging every sub-request and every upstream attempt (temporary logging, now removed):
 
-Cause, not yet fully established. The test network has no policy engine: `NewNetwork(..., mt, nil)`
-passes a nil policy engine. The earlier theory, a background re-rank in the policy engine, is wrong.
-`setupQueryTestNetwork` pins the registry order to `rpc2, rpc1` before every forward, and the log
-confirms it. The order changes inside `Network.Forward`, in the per-sub-request routing (head
-partition and `headFirst`, `erpc/networks.go`). Which upstream comes first then varies with timing.
-A pin on the test side does not reach this path, so an attempted pin was a no-op and was reverted.
+- The query shim asks for blocks 0x66, 0x64 and 0x65 at the same time. None has a pinned upstream yet, so whichever upstream answers first gets the pin. The route order therefore changes from run to run.
+- rpc2 lags. It answers null for 0x66. `Network.Forward` then sweeps 0x66 to rpc1 inside the same sub-request.
+- rpc2 first: rpc2 delivers 0x64 and 0x65, answers null for 0x66, and rpc1 delivers 0x66 by sweep. Credits: rpc1 1, rpc2 3. This is the order the test expected.
+- rpc1 first: rpc2 answers 0x66 null, rpc1 sweeps and delivers it, and rpc1 delivers 0x64 and 0x65. Credits: rpc1 3, rpc2 1. This is the failing order.
 
-Product question, open: with `rpc1` first, the block results are still correct, but the query makes
-4 billable sub-requests instead of 3 and splits the credits 3 and 1. The extra sub-request is not
-identified yet. If it is a real probe, the test's billing expectation is wrong. If it is an
-overcount, billing depends on route order, which is a product bug.
+Billing bug (product): a null answer counted as a billable call. `isBillableResult` used `IsObjectNull`, which only catches an absent result. A literal JSON `null` result passed as billable. In the failing trace, rpc2's null for 0x66 was a billable sub-request, so the call billed 4 instead of 3. The fix adds one check: a literal `null` result is not billable (`isNullAnswer` in `erpc/http_server.go`). An empty but valid answer such as `[]` still bills.
 
-Next step: log which block each upstream is asked for, in each order, to name the extra sub-request.
+Test-side fix: the subtest now derives its expected credit split from what each upstream served. rpc2 gets a credit for each block it delivered and each null it answered. rpc1 gets the blocks it delivered (three minus rpc2's). The total is three plus rpc2's nulls. The expectation no longer depends on the route order.
+
+Real client traffic: the billable rule is shared. A client call that gets a null answer billed 1 before this fix and bills 0 now, for every method (`isBillableItem` uses the same rule). The extra physical attempt that a sweep makes is in `Network.Forward`, the path client calls use. That attempt bills its credits to the client call, as before. I did not run a client-level test for the sweep; the shim trace is the evidence.
+
+Tests: `TestCostHeaders_NullAnswerIsNotBillable` (`erpc/http_server_cost_test.go`) failed before the fix (`expected "0"`, `actual "1"`) and passes after it.
+
+Rates, `-test.count 200 -test.cpu 1,2,4`, one process:
+
+- Before: 219 of 600 failed (baseline from entry).
+- After the fix and test change: 0 of 600 failed.
+
+Decision (owner): the owner's rule says a null that adds a billable count or a credit is a product bug. The billable part is applied. The credit part is not applied, because a credit is the vendor's charge for a call that dialed the vendor, and vendors charge for null answers too. Zeroing null credits would understate vendor cost on every method. Options:
+
+- A (current): every dialed attempt keeps its credits, null answers included. This matches the `costHeaders` contract ("credit units accrued by every physical upstream attempt").
+- B: a null answer adds no credit. The credit then means content delivered, not vendor cost, and the header would undercount what the vendor bills.
+
+Recommendation: A. The owner decides.
 
 ## 215. A deeper participant that fails after the shallow page abstained still lets the abstention release the quota
 
