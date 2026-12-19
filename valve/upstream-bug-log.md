@@ -8215,29 +8215,32 @@ Race (`-race`) on `architecture/svm` and `consensus`: passes.
 
 ## 214. The Shim lagging-upstream subtest fails on its credit and billing counts when the upstreams route in the other order
 
-**Status:** open. No fix is committed. The subtest is `TestNetworkQuery_Shim/a_lagging_upstream's_null_never_hides_an_available_block`
-(`erpc/networks_query_test.go`). Upstream `main` has the same test (`erpc/networks_query_test.go`).
+**Status: FIXED** in the test. It was a test bug, not a product bug. The billing rule is documented and the product is unchanged. Upstream `main` has the same code and the same test; the test fix applies there too. Not reported upstream.
 
-Symptom: the assertions on `X-ERPC-Billable` (line 648, expected `3`, got `4`) and `X-ERPC-Credits`
-(line 649, expected `rpc1=1;rpc2=3`, got `rpc1=3;rpc2=1`) fail. The block, cursor, and lagged-upstream
-assertions pass in every failing run.
+Subtest: `TestNetworkQuery_Shim/a_lagging_upstream's_null_never_hides_an_available_block` (`erpc/networks_query_test.go`). Unit cases: `TestNetworkQuery_ShimReaskAfterNull`.
 
-Reproduction on the base build (`fb7de217`), `-test.count 200` at `-test.cpu 1,2,4` in one process:
-219 of 600 runs failed. At `-test.cpu 1`, with the registry order logged, 12 of 12 runs failed.
+Cause, found by logging every sub-request and every upstream attempt (temporary logging, now removed):
 
-Cause, not yet fully established. The test network has no policy engine: `NewNetwork(..., mt, nil)`
-passes a nil policy engine. The earlier theory, a background re-rank in the policy engine, is wrong.
-`setupQueryTestNetwork` pins the registry order to `rpc2, rpc1` before every forward, and the log
-confirms it. The order changes inside `Network.Forward`, in the per-sub-request routing (head
-partition and `headFirst`, `erpc/networks.go`). Which upstream comes first then varies with timing.
-A pin on the test side does not reach this path, so an attempted pin was a no-op and was reverted.
+- The query shim asks for block 0x66 and for blocks 0x64 and 0x65 at the same time. Whether a pin to an upstream is set before 0x66 is sent decides the route for 0x66:
+  - Pin set before 0x66 is sent (for example rpc2 answered 0x64 and 0x65 first): 0x66 goes to rpc2 with the pin. rpc2 answers null. The shim re-asks 0x66 to rpc1 as a second sub-request. That is 2 billable sub-requests for 0x66, so the call bills 4.
+  - No pin when 0x66 is sent: `Network.Forward` sweeps 0x66 from rpc2 to rpc1 inside one sub-request. That is 1 billable sub-request for 0x66, so the call bills 3.
+- The credit split also follows the route order: rpc2 delivers the blocks it answers first, and rpc1 delivers the rest.
 
-Product question, open: with `rpc1` first, the block results are still correct, but the query makes
-4 billable sub-requests instead of 3 and splits the credits 3 and 1. The extra sub-request is not
-identified yet. If it is a real probe, the test's billing expectation is wrong. If it is an
-overcount, billing depends on route order, which is a product bug.
+The documented contract (`docs/pages/operation/directives.mdx`, the cost headers table; `docs/pages/reference/evm/method-handlers.mdx`, "Billing.") says that an empty-but-valid response bills, and that a query call counts each sub-request, a retry or re-ask included. So a re-ask after a null bills, and 4 is correct when the re-ask happens. The subtest wrongly assumed one route order and asserted a count that depends on the order.
 
-Next step: log which block each upstream is asked for, in each order, to name the extra sub-request.
+Fix (test only):
+
+- `TestNetworkQuery_ShimReaskAfterNull` pins the 0x66 sub-request directly. Pinned to rpc2, the null is re-asked: 2 billable, and credits rpc1 1 and rpc2 1. Unpinned, the network sweeps inside one sub-request: 1 billable, and credits rpc1 1 and rpc2 1. Each case uses a fresh network.
+- The subtest keeps the blocks, the cursor, and the exact credit split (blocks delivered by each upstream, plus rpc2's nulls). It no longer asserts the billable total.
+
+No product code changed. `isBillableResult` is as it was at `20882386`.
+
+Open owner decision: whether a re-ask after a null should bill. Today it does, and only in the query shim (the shim re-asks a pinned upstream's null through `forwardSubrequest`). Any change there must be scoped to the shim. It must not change `isBillableResult`, because that function is shared by every client call, and a null from a client call would then stop billing. Vendors also charge for null answers, so the credit side is separate from the billable side.
+
+Rates, `-test.count 200 -test.cpu 1,2,4`, one process:
+
+- Before: 219 of 600 failed.
+- After: 0 of 600 failed (600 pass: `-test.count 200 -test.cpu 1,2,4`, the subtest alone). The unit cases pass 30 of 30 runs each. `TestNetworkQuery` and `TestCostHeaders` pass in one run.
 
 ## 215. A deeper participant that fails after the shallow page abstained still lets the abstention release the quota
 
@@ -8316,25 +8319,39 @@ Docker, which this machine does not run. The rest of `data` passes with them ski
 
 ## 218. `TestAdminApi_ApiKeyLifecycle` gets 404 on its first network call when `rpc1` does not register within 30 s
 
-**Status:** open. Not fixed. Upstream `main` has the same code: `upstream/registry.go` returns `NewErrNetworkNotSupported` on the same two paths, and `erpc/admin_api_test.go` has the same test.
+**Status: FIXED in the fork.** `ProjectsRegistry.BootstrapAndWait` returned on the first project that failed, so the other project never registered its upstreams. The fix runs every project and returns the first error. Upstream `main` has no `BootstrapAndWait` at all, so this trigger is fork-only. The shared 404 path (`upstream/registry.go`, `ErrNetworkNotSupported`) is the same code upstream, and it is what the client sees.
 
-Symptom: the consumer request on `key-6` (`erpc/admin_api_test.go:214`) returns 404, and so do the memory-key request (`:218`) and the updated-key request (`:252`). The 404 is `network 'evm:123' is not supported`. Each failing iteration takes about 31 s, which is the registry's 30 s wait, and then returns the 404.
+Symptom: the consumer request on `key-6` (`erpc/admin_api_test.go:214`) returns 404, and so do the memory-key request (`:218`) and the updated-key request (`:252`). The 404 is `network 'evm:123' is not supported`, after about 31 s.
 
-Rate: 2 failing iterations in 80 at `-test.cpu 4` with two copies running at once (`-test.count 40` each), with debug logging on. The original report counted 7 in 600 at the same settings.
+Rates. Before the fix: 16 failing iterations in 124, at `-test.cpu 4` with four copies at once (`-test.count 150` each, `LOG_LEVEL=warn`, a build that only logged the project order). The earlier report was 2 in 80 at two copies. After the fix: 0 failing in 600 (`-test.count 300` in each of two copies at once, `-test.cpu 4`, `LOG_LEVEL=warn`, the final test binary).
 
-What is established:
+Every failing iteration visited `open_project` first. None of the 108 passing iterations did.
 
-- Registry state at the 404: no task is listed (`RangeTaskStates` is empty) and `upstreams=0`. The "all providers terminal" test is true because no provider task exists at that moment.
-- `rpc1`'s own `eth_chainId` probe succeeds in the failing iteration (`err=nil`, chain 123). The probe repeats about every 2.5 s, so `rpc1` bootstrap keeps retrying after a success. Something after the chain ID step fails or is dropped, and `rpc1` never enters `networkUpstreams`. Not yet identified.
-- The chain 123 public list adds a second provider. Its upstream (`public-evm:123-https://rpc.fusespark.io`) sends real requests, and gock refuses them with `gock: cannot match any request`. Each failing iteration logs about 49 of these. This is a fixture gap: the test does not mock that host. It is not the 404 cause on its own, because the same host is also in passing iterations.
+Mechanism, with evidence:
 
-Mock or product: not decided. The gock state is not shared across processes, and the mock for `rpc1` answers `eth_chainId` correctly. The remaining question is why a successful `rpc1` bootstrap does not register.
+- The fixture (`erpc/http_server_test.go`, `createServerTestFixtures`) calls `erpcInstance.BootstrapAndWait(ctx)` and ignores the error.
+- `erpc/projects_registry.go` `BootstrapAndWait` (old code) looped over `preparedProjects` and returned on the first error.
+- `open_project` has no upstreams. Its public provider is cold (`vendor remote-data cache not yet populated`, `thirdparty/remote_cache.go:85`), so its `PrepareUpstreamsForNetwork` waits the full 30 s and returns `ErrNetworkInitializing`. The loop returned there, and `test_project` never ran its bootstrap, so no task was ever created for `rpc1`.
+- At the 404, the registry state matches the earlier note: no task, no upstream. The first request sees no provider task and returns `ErrNetworkNotSupported` at once (`upstream/registry.go:357`). The total is about 31 s.
+- Go randomizes the start of a map walk. With two entries in one bucket, the other order happens about one time in eight, which fits 16 in 124.
 
-Next step: log each step after `detectFeatures` for `rpc1` in a failing iteration, then decide. If a configured network that is still starting answers 404 for the whole wait, the message reads as permanent. That is a product question, and it is not changed here.
+Correction to the earlier note: `rpc1`'s chain ID probe did not succeed in a failing iteration, because `rpc1` was never bootstrapped. The retries every few seconds belong to `open_project`'s public provider (`rpc.fusespark.io`), at intervals of about 3 s, 4.5 s, 6.75 s, 10 s, and 15 s.
+
+Verdict: product, in the fork's `BootstrapAndWait` contract, which says every project settles. The fixture uses it correctly.
+
+Fix: `erpc/projects_registry.go`, `ProjectsRegistry.BootstrapAndWait` runs every project and returns the first error. The error values are unchanged.
+
+Test: `erpc/projects_bootstrap_test.go`, `TestProjectsRegistry_BootstrapAndWaitRegistersEveryProjectWhenOneFails`. It fails on the old code in 10 of 10 attempts (`Condition never satisfied`, 5 s each) and passes in about 5 s on the fix. It runs 10 fresh instances, because the visit order is random.
+
+Not changed, open: `erpc/projects.go` `PreparedProject.BootstrapAndWait` has the same early return between its upstream step and its network step. No test has shown it yet.
+
+Not changed, open: the fixture's `rpc.fusespark.io` provider host is not mocked, so gock refuses about 49 requests per failing iteration. This is a fixture gap, not the cause.
+
+Upstream: `upstream/main` has no `BootstrapAndWait` (checked with `git show upstream/main:erpc/projects_registry.go` and `upstream/registry.go`). Its fixtures call the fire-and-forget `Bootstrap` (`erpc/http_server_test.go:117`), which has no early return. So upstream does not have this trigger.
 
 ## 219. A node's hash age can start from another node's earlier vote, so a rogue head can take the view in the gap between its number and its vote
 
-**Status:** open. The fix is proposed here and is not applied in the fork. Not reported upstream.
+**Status: FIXED in the fork** by the change below. Not reported upstream.
 
 Symptom: `TestServedTip_StalledHeadIsBenched`, subtest "a staleness verdict ends when the node catches up, so a plausible rogue cannot keep it" (`erpc/networks_served_tip_test.go`), fails about once in 1,000 runs. The view then stands at the rogue's head, and both honest nodes stay benched, because their hash ages never end.
 
@@ -8349,11 +8366,11 @@ block time    W
 12 s          36 s
 ```
 
-Fix proposed: `ageHashVote` never starts a node's age before its own number rose, when that number already stands at the lag reference. The tracker records `numberRoseAt` in `setLatestBlockNumber` when a number rises. The change touches only a node whose number is at the reference and whose vote is still below it, which is the gap between the two calls. Normal operation changes only in that window: the age starts when the node reports, not at an earlier vote by another node, and the delay is the node's own poll lag.
+Fix: `ageHashVote` never starts a node's age before its own number rose, when that number already stands at the lag reference. The tracker records `numberRoseAt` in `setLatestBlockNumber` when a number rises. The change touches only a node whose number is at the reference and whose vote is still below it, which is the gap between the two calls. Normal operation changes only in that window: the age starts when the node reports, not at an earlier vote by another node, and the delay is the node's own poll lag.
 
 Rejected: (i) one lock across `SetLatestBlockNumber` and `RecordHashVote`, which changes intake's locking for every header; (iii) stopping `lagReference` from floating on the view, which changes the view for every chain that legitimately moves ahead.
 
-Tests (written with the fix, not committed):
+Tests:
 
 - `erpc/networks_served_tip_race_test.go` `TestServedTipRace_NumberBeforeVote` reproduces the gap through intake and fails on the current code in 60 of 60 runs, each run with the wider case beside it. The view reaches the rogue's head and both honest nodes bench. It passes with the fix.
 - `erpc/networks_served_tip_race_test.go` `TestServedTipRace_LateSecondVoter` is the wider case: an honest node has reported and voted N, and the other honest node is still at N-1. Its age starts at the rogue's earlier vote, so it is stale while its poll is late, but the rogue cannot take the view: the honest node that reported keeps the voter need at two. On the current code it failed once in 440 runs. That failure came in a run that also ran the first test, and its message was not captured; the other 439 runs passed, alone and together. The likely cause is the same gap in that node's own report, since the chain tracker runs on its own clock. This is not confirmed.
