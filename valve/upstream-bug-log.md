@@ -8331,3 +8331,32 @@ What is established:
 Mock or product: not decided. The gock state is not shared across processes, and the mock for `rpc1` answers `eth_chainId` correctly. The remaining question is why a successful `rpc1` bootstrap does not register.
 
 Next step: log each step after `detectFeatures` for `rpc1` in a failing iteration, then decide. If a configured network that is still starting answers 404 for the whole wait, the message reads as permanent. That is a product question, and it is not changed here.
+
+## 219. A node's hash age can start from another node's earlier vote, so a rogue head can take the view in the gap between its number and its vote
+
+**Status:** open. The fix is proposed here and is not applied in the fork. Not reported upstream.
+
+Symptom: `TestServedTip_StalledHeadIsBenched`, subtest "a staleness verdict ends when the node catches up, so a plausible rogue cannot keep it" (`erpc/networks_served_tip_test.go`), fails about once in 1,000 runs. The view then stands at the rogue's head, and both honest nodes stay benched, because their hash ages never end.
+
+Cause: one accepted header reaches the tracker in two steps. `ObserveHead(N)` sets the node's number first (`erpc/network_intake.go:292`), and `recordHashVote(N)` sets its vote after (`:300`). Between the two, the number is N and the vote is N-1. A chain tracker read in that gap (`EvmHashVoters`, `erpc/network_intake.go` near 932) runs `ageHashVote` (`health/tracker.go`). It starts the honest node's age at `firstVoteAbove`, the earliest vote for N, which the rogue cast more than the freshness window W earlier. Both honest votes look stale, the voter need falls from two to one, and the rogue alone backs the view. `lagReference` then floors on the view, so the honest votes stay below the reference, and the ages never end.
+
+The freshness window W is `health.FreshnessWindow(block time)`, which is max(3 × block time, 2 s), capped at 60 s:
+
+```
+block time    W
+0.75 s        2.25 s (2.34 s as measured in the unit test)
+2 s           6 s
+12 s          36 s
+```
+
+Fix proposed: `ageHashVote` never starts a node's age before its own number rose, when that number already stands at the lag reference. The tracker records `numberRoseAt` in `setLatestBlockNumber` when a number rises. The change touches only a node whose number is at the reference and whose vote is still below it, which is the gap between the two calls. Normal operation changes only in that window: the age starts when the node reports, not at an earlier vote by another node, and the delay is the node's own poll lag.
+
+Rejected: (i) one lock across `SetLatestBlockNumber` and `RecordHashVote`, which changes intake's locking for every header; (iii) stopping `lagReference` from floating on the view, which changes the view for every chain that legitimately moves ahead.
+
+Tests (written with the fix, not committed):
+
+- `erpc/networks_served_tip_race_test.go` `TestServedTipRace_NumberBeforeVote` reproduces the gap through intake and fails on the current code in 60 of 60 runs, each run with the wider case beside it. The view reaches the rogue's head and both honest nodes bench. It passes with the fix.
+- `erpc/networks_served_tip_race_test.go` `TestServedTipRace_LateSecondVoter` is the wider case: an honest node has reported and voted N, and the other honest node is still at N-1. Its age starts at the rogue's earlier vote, so it is stale while its poll is late, but the rogue cannot take the view: the honest node that reported keeps the voter need at two. On the current code it failed once in 440 runs. That failure came in a run that also ran the first test, and its message was not captured; the other 439 runs passed, alone and together. The likely cause is the same gap in that node's own report, since the chain tracker runs on its own clock. This is not confirmed.
+- `health/tracker_hash_gap_test.go` `TestTrackerHashAge_NumberBeforeVote` pins the gap directly at 0.75 s and 2 s block times. It fails on the current code (age 3.34 s against W of 2.34 s, and 7 s against 6 s) and passes with the fix.
+
+Upstream `main` (`506d470e`) has the same order of calls, at `network_intake.go:292` and `:300`. Its `lagReference` and `ageHashVote` are identical to this fork's, so the fix applies there as well.
