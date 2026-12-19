@@ -328,9 +328,60 @@ func TestCounterInt64_StaleRemoteEchoKeepsHeldRollback(t *testing.T) {
 	counter.processNewValue(UpdateSourceTryUpdate, 1999, time.Now())
 	assert.Equal(t, int64(9000), counter.GetValue(), "a first large drop is held")
 
-	counter.processNewState("remote", CounterInt64State{Value: 9000, UpdatedAt: stampOfRise})
+	counter.processNewState("remote", CounterInt64State{Value: 9000, UpdatedAt: stampOfRise, UpdatedBy: "peer"})
 	assert.Equal(t, int64(9000), counter.GetValue())
 
 	counter.processNewValue(UpdateSourceTryUpdate, 2000, time.Now())
 	assert.Equal(t, int64(2000), counter.GetValue(), "the stale echo must not clear the held drop")
+}
+
+// A peer can push a zero state before this counter has any state of its own.
+// That must not panic, whatever the rollback tolerance.
+func TestCounterInt64_RemoteStateOnFreshCounterDoesNotPanic(t *testing.T) {
+	for _, ignoreRollbackOf := range []int64{0, 1000} {
+		t.Run(fmt.Sprintf("ignoreRollbackOf=%d", ignoreRollbackOf), func(t *testing.T) {
+			registry, _, _ := setupTest("my-dev")
+			counter := &counterInt64{
+				registry:         registry,
+				key:              "my-dev/fresh",
+				ignoreRollbackOf: ignoreRollbackOf,
+			}
+			assert.NotPanics(t, func() {
+				counter.processNewState("remote", CounterInt64State{Value: 0, UpdatedAt: 1})
+			})
+			assert.Equal(t, int64(0), counter.GetValue())
+		})
+	}
+}
+
+// A held remote drop advances this counter's order key so its own bookkeeping
+// wins the next reconcile. A push of the current value under that new key is an
+// echo of this counter's own state, not a reading at the head, so it must not
+// clear the hold. A reading from a peer newer than the hold still does. The local
+// 8500 is a large drop from 10000 that only an intact hold (held 8000) admits.
+func TestCounterInt64_OwnEchoAfterHeldRemoteDropKeepsHold(t *testing.T) {
+	setup := func(t *testing.T) (*counterInt64, int64) {
+		registry, _, _ := setupTest("my-dev")
+		registry.instanceId = "self"
+		counter := &counterInt64{registry: registry, key: "my-dev/echo", ignoreRollbackOf: 1000}
+		counter.processNewValue(UpdateSourceTryUpdate, 10000, time.Now())
+		riseStamp := counter.updatedAtMs()
+		counter.processNewState("remote", CounterInt64State{Value: 8000, UpdatedAt: riseStamp + 10, UpdatedBy: "peer"})
+		assert.Equal(t, int64(10000), counter.GetValue(), "the peer's drop is held")
+		return counter, counter.updatedAtMs()
+	}
+
+	t.Run("this counter's own echo under the advanced key keeps the hold", func(t *testing.T) {
+		counter, ownKey := setup(t)
+		counter.processNewState("remote", CounterInt64State{Value: 10000, UpdatedAt: ownKey, UpdatedBy: "self"})
+		counter.processNewValue(UpdateSourceTryUpdate, 8500, time.Now())
+		assert.Equal(t, int64(8500), counter.GetValue(), "the hold survived the echo, so 8500 is admitted")
+	})
+
+	t.Run("a peer's reading newer than the hold clears it", func(t *testing.T) {
+		counter, ownKey := setup(t)
+		counter.processNewState("remote", CounterInt64State{Value: 10000, UpdatedAt: ownKey + 10, UpdatedBy: "peer"})
+		counter.processNewValue(UpdateSourceTryUpdate, 8500, time.Now())
+		assert.Equal(t, int64(10000), counter.GetValue(), "the head reading cleared the hold, so 8500 is held anew")
+	})
 }

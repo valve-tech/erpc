@@ -191,13 +191,26 @@ func (s *counterState) admits(v int64, now time.Duration) bool {
 // hold is the state holding a large drop to v; a run of them keeps the
 // time it began.
 func (s *counterState) hold(v int64, now time.Duration, stamp int64) *counterState {
-	h := *s
+	var h counterState
+	if s != nil {
+		h = *s
+	}
+	starts := h.held <= 0
 	h.held = v
-	if s.held <= 0 {
+	if starts {
 		h.heldSince = now
 		h.heldStamp = stamp
 	}
 	return &h
+}
+
+// echoesHold reports whether a remote state of the held value is an echo, not a
+// reading at the head that clears the hold. An echo is this instance's own state,
+// including the key its push carries after it advanced past a peer's drop, or a
+// state stamped no later than the hold began. Nil-safe: a counter with no state
+// has no hold.
+func (s *counterState) echoesHold(st CounterInt64State, instanceId string) bool {
+	return s != nil && s.held > 0 && (st.UpdatedBy == instanceId || st.UpdatedAt <= s.heldStamp)
 }
 
 // unheld is the state without its held drop, nil when it holds none: the
@@ -318,9 +331,7 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 		}
 
 		if newVal == currentValue {
-			if cur.held > 0 && isRemoteUpdate && st.UpdatedAt <= cur.heldStamp {
-				// An echo of a state this counter already had, stamped before the
-				// hold began: it is not a head reading, so the held drop stays.
+			if isRemoteUpdate && cur.echoesHold(st, c.registry.instanceId) {
 				return false
 			}
 			if !c.clearHeld(cur) {
