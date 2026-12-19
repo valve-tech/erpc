@@ -8266,3 +8266,34 @@ in 250. An early end also explains the remaining dispute in entry 213, where `ar
 
 Open: decide whether the early exit should wait for slots that have not drawn yet, or whether the test
 should assert only the slots that drew. The first changes round timing, so it is a product decision.
+
+## 217. A stale remote echo of the current value clears a held large rollback, so a real drop is refused
+
+**Status: FIXED in the fork.** `TestCounterInt64_StaleRemoteEchoKeepsHeldRollback`
+(`data/shared_state_registry_test.go`) pins it, deterministically and without sleeps. Upstream
+`main` has the same counter (`data/shared_state_variable.go`, `processNewState`, `clearHeld(cur)`
+on an equal value). Not reported upstream.
+
+Symptom: `TestCovPoller_LargeRollbackIsReportedToTracker` (`architecture/evm/cov_poller_test.go`)
+fails at line 1179 with `expected 2000, actual 9000`: the finalized head does not drop to 2000
+after a large drop that was held. It passes alone.
+
+Cause (product): `processNewState`, `data/shared_state_variable.go`. A large drop is held
+until a reading at the head (`clearHeld`), or until the lower side moves. A remote state with the
+same value as the counter's current value counted as that reading, and cleared the hold. The
+counter's own background push can echo an older state back. In the failing run, the echo of
+9000, stamped at the earlier rise, arrived after the hold began. It cleared the hold, so the next
+local reading of 2000 was held again, and the counter stayed at 9000.
+
+Fix: a hold now records the order key (UpdatedAt) that the counter carried when the run of large
+drops began (`counterState.heldStamp`). A remote state of the same value counts as a head reading
+only if its key is newer than that stamp. An echo of an older state does not clear the hold. Local
+readings and newer remote readings are unchanged.
+
+Reproduction before the fix: 5 of 4,800 runs failed (six concurrent copies of the evm test binary,
+`-test.count 400`, `-test.cpu 1,4`). The instrumented log showed the remote echo of 9000 between
+the local 3000 and the local 2000 drops. After the fix: 0 of 4,800 under the same load. The data
+package passes, with `-race` on the counter tests.
+
+Also in `data` (`go test ./data/`): the DynamoDB tests fail on this machine because they start a
+container. They are unrelated to this change and run on the pipeline with Docker.

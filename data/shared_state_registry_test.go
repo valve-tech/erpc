@@ -308,3 +308,29 @@ func TestSharedStateRegistry_GetCounterInt64_WatchFailure(t *testing.T) {
 	counter.TryUpdate(context.Background(), 42, time.Now())
 	assert.Equal(t, int64(42), counter.GetValue()) // Should still work with local value
 }
+
+// A held large drop is cleared by a remote reading at the head, not by an echo
+// of a state this counter already had. Here the rise to 9000 was stamped, and
+// the drop was held. A remote echo of 9000 with that old stamp must not clear
+// the hold, so the next local reading of 2000 is admitted. Driving the
+// updates directly makes the order deterministic, with no sleeps.
+func TestCounterInt64_StaleRemoteEchoKeepsHeldRollback(t *testing.T) {
+	registry, _, _ := setupTest("my-dev")
+	counter := &counterInt64{
+		registry:         registry,
+		key:              "my-dev/finalized",
+		ignoreRollbackOf: 1000,
+	}
+
+	counter.processNewValue(UpdateSourceTryUpdate, 9000, time.Now())
+	stampOfRise := counter.updatedAtMs()
+
+	counter.processNewValue(UpdateSourceTryUpdate, 1999, time.Now())
+	assert.Equal(t, int64(9000), counter.GetValue(), "a first large drop is held")
+
+	counter.processNewState("remote", CounterInt64State{Value: 9000, UpdatedAt: stampOfRise})
+	assert.Equal(t, int64(9000), counter.GetValue())
+
+	counter.processNewValue(UpdateSourceTryUpdate, 2000, time.Now())
+	assert.Equal(t, int64(2000), counter.GetValue(), "the stale echo must not clear the held drop")
+}

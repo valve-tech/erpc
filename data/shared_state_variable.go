@@ -131,6 +131,11 @@ type counterState struct {
 	// of large drops began; see admits.
 	held      int64
 	heldSince time.Duration
+	// heldStamp is the order key (UpdatedAt) the counter carried when the
+	// run of large drops began. A remote state of the same value that is not
+	// newer than it is an echo of a state already here, not a reading at the
+	// head, so it does not clear the hold.
+	heldStamp int64
 }
 
 // largeRollbackMaxHold bounds how long a large drop waits for its lower
@@ -185,11 +190,12 @@ func (s *counterState) admits(v int64, now time.Duration) bool {
 
 // hold is the state holding a large drop to v; a run of them keeps the
 // time it began.
-func (s *counterState) hold(v int64, now time.Duration) *counterState {
+func (s *counterState) hold(v int64, now time.Duration, stamp int64) *counterState {
 	h := *s
 	h.held = v
 	if s.held <= 0 {
 		h.heldSince = now
+		h.heldStamp = stamp
 	}
 	return &h
 }
@@ -312,6 +318,11 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 		}
 
 		if newVal == currentValue {
+			if cur.held > 0 && isRemoteUpdate && st.UpdatedAt <= cur.heldStamp {
+				// An echo of a state this counter already had, stamped before the
+				// hold began: it is not a head reading, so the held drop stays.
+				return false
+			}
 			if !c.clearHeld(cur) {
 				continue
 			}
@@ -411,7 +422,7 @@ func (c *counterInt64) processNewState(source string, st CounterInt64State) bool
 			return false
 		}
 		if now := rollbackClock(); c.ignoreRollbackOf > 0 && !cur.admits(newVal, now) {
-			if !c.state.CompareAndSwap(cur, cur.hold(newVal, now)) {
+			if !c.state.CompareAndSwap(cur, cur.hold(newVal, now, c.updatedAtMs())) {
 				continue
 			}
 			// Same bookkeeping as a small rollback, so the higher local
@@ -516,7 +527,7 @@ func (c *counterInt64) processNewValue(source string, newVal int64, at time.Time
 		}
 
 		if now := rollbackClock(); c.ignoreRollbackOf > 0 && !cur.admits(newVal, now) {
-			if !c.state.CompareAndSwap(cur, cur.hold(newVal, now)) {
+			if !c.state.CompareAndSwap(cur, cur.hold(newVal, now, c.updatedAtMs())) {
 				continue
 			}
 			c.registry.logger.Debug().
