@@ -144,6 +144,19 @@ func anyMissingDataWaiverOptIn(reqs []*common.ConsensusRequiredParticipant) bool
 // into the MissingData waiver: a MissingData vote from one of them can be
 // released, so it may abstain instead of voting incomplete data. Nil when
 // none do.
+// participantPool returns the ids of the upstreams a round of maxParticipants
+// slots draws, in routed order: the first maxParticipants of ups, and at least
+// one, matching how the executor spawns slots. The round fixes this pool before
+// any slot answers, so a slot judging its answer sees the whole round.
+func participantPool(ups []common.Upstream, maxParticipants int) map[string]struct{} {
+	size := max(maxParticipants, 1)
+	pool := make(map[string]struct{}, min(len(ups), size))
+	for _, u := range ups[:min(len(ups), size)] {
+		pool[u.Id()] = struct{}{}
+	}
+	return pool
+}
+
 func missingDataAbstainers(reqs []*common.ConsensusRequiredParticipant, ups []common.Upstream) map[string]struct{} {
 	var out map[string]struct{}
 	for _, u := range ups {

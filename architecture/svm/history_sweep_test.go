@@ -300,14 +300,18 @@ func TestPostForward_HistorySweep_ConsensusSlotScopedToRound(t *testing.T) {
 		{"getSignaturesForAddress", `["addr",{"limit":5}]`, sigPage(2)},
 		{"getSignatureStatuses", `[["a"],{"searchTransactionHistory":true}]`, withNull},
 	}
+	// The round is its participant pool, fixed when the round starts. A
+	// participant slot draws its upstream in its own goroutine, so the archive
+	// can be in the pool yet not drawn when the pruned slot answers.
 	rounds := []struct {
-		name                      string
-		abstainer, archiveInRound bool
-		wantMissing               bool
+		name                                    string
+		abstainer, archiveInRound, archiveDrawn bool
+		wantMissing                             bool
 	}{
-		{"waiver quota, deeper participant in the round", true, true, true},
-		{"waiver quota, deeper upstream outside the round", true, false, false},
-		{"no waiver quota, deeper participant in the round", false, true, false},
+		{"waiver quota, deeper participant in the round", true, true, true, true},
+		{"waiver quota, deeper participant in the round, not yet drawn", true, true, false, true},
+		{"waiver quota, deeper upstream outside the round", true, false, false, false},
+		{"no waiver quota, deeper participant in the round", false, true, true, false},
 	}
 	for _, m := range methods {
 		for _, rc := range rounds {
@@ -318,7 +322,12 @@ func TestPostForward_HistorySweep_ConsensusSlotScopedToRound(t *testing.T) {
 				if rc.abstainer {
 					req.ExecState().SetMissingDataAbstainers(map[string]struct{}{"pruned": {}})
 				}
+				pool := map[string]struct{}{"pruned": {}}
 				if rc.archiveInRound {
+					pool["archive"] = struct{}{}
+				}
+				req.ExecState().SetConsensusParticipants(pool)
+				if rc.archiveDrawn {
 					require.True(t, req.ReserveUpstream(archive))
 				}
 				require.True(t, req.ReserveUpstream(pruned))

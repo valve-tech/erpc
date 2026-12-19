@@ -174,6 +174,7 @@ func (e *executor) Run(
 		}
 		st.SetKeepEmptyConsensusSlot(keep)
 		st.SetMissingDataAbstainers(missingDataAbstainers(e.config.requiredParticipants, originalReq.Upstreams()))
+		st.SetConsensusParticipants(participantPool(originalReq.Upstreams(), e.maxParticipants))
 	}
 
 	labels := e.extractMetricsLabels(ctx, originalReq)

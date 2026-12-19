@@ -165,6 +165,12 @@ type ExecState struct {
 	// MissingData abstention only where the waiver can release it.
 	missingDataAbstainers atomic.Pointer[map[string]struct{}]
 
+	// consensusParticipants holds the ids of the upstreams the consensus round
+	// fixed as its participant pool when it started. A participant slot draws
+	// its upstream in its own goroutine, so reservation alone cannot say which
+	// upstreams belong to the round while a slot is still answering.
+	consensusParticipants atomic.Pointer[map[string]struct{}]
+
 	StartedAt time.Time
 
 	// upstreamAttempts records every (upstream, attempt) tuple in the
@@ -426,6 +432,33 @@ func (s *ExecState) SetMissingDataAbstainers(ids map[string]struct{}) {
 		return
 	}
 	s.missingDataAbstainers.Store(&ids)
+}
+
+// SetConsensusParticipants records the ids of the upstreams the consensus round
+// fixed as its participant pool. Nil clears it.
+func (s *ExecState) SetConsensusParticipants(ids map[string]struct{}) {
+	if s == nil {
+		return
+	}
+	if ids == nil {
+		s.consensusParticipants.Store(nil)
+		return
+	}
+	s.consensusParticipants.Store(&ids)
+}
+
+// ConsensusParticipant reports whether upstreamId is in the consensus round's
+// participant pool, whether or not a slot has drawn it yet.
+func (s *ExecState) ConsensusParticipant(upstreamId string) bool {
+	if s == nil {
+		return false
+	}
+	ids := s.consensusParticipants.Load()
+	if ids == nil {
+		return false
+	}
+	_, ok := (*ids)[upstreamId]
+	return ok
 }
 
 // MissingDataAbstainer reports whether upstreamId's consensus quota can waive

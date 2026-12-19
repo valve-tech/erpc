@@ -233,7 +233,7 @@ func deeperFloorSelected(ctx context.Context, u common.Upstream, r *common.Norma
 		if other == u {
 			continue
 		}
-		if inRound && !r.Reserved(other) {
+		if inRound && !r.ExecState().ConsensusParticipant(other.Id()) {
 			continue
 		}
 		if f, ok := upstreamFloor(other); ok && f < floor {

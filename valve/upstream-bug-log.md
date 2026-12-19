@@ -8151,3 +8151,37 @@ unconfirmed timed-out or transport-failed send answers -32000 with the message
 "transaction may have been sent; check by hash" and the hash in `data`.
 
 Not reported upstream yet. The same code is in upstream.
+
+## 213. A short signature page votes as data when its deeper archive is in the round but not yet drawn
+
+**Status: FIXED in the fork.** `TestPostForward_HistorySweep_ConsensusSlotScopedToRound`
+(`architecture/svm/history_sweep_test.go`, case "not yet drawn") and `TestParticipantPool`
+(`consensus/quota_test.go`) pin it. `TestSvm_Consensus_MissingData_ShortSignaturePageAbstains`
+(`erpc/svm_consensus_history_waiver_test.go`) is the end-to-end check. Upstream `main` (checked
+at `upstream/main`) has the same sweep (`architecture/svm/history_sweep.go`, `r.Reserved(other)`).
+Not reported upstream.
+
+The short-page verdict (`signaturesForAddressShortPageToMissingData`, `architecture/svm/history_sweep.go`)
+asks `deeperFloorSelected` whether another participant of the same consensus round holds a
+deeper ledger floor. Inside a round, `deeperFloorSelected` skipped every other upstream
+that was not `Reserved`. A participant slot draws its upstream in its own goroutine
+(`consensus/executor.go`, `executeParticipant`), so an archive slot that had not drawn yet
+was not reserved. The internal slot answered first, its short page found no deeper
+participant, and the page voted as data. The round then failed with
+`ErrConsensusCompositionDispute`, because the waiver never saw a MissingData abstention.
+
+The failure depends on which slot runs first. In the reproduction, `-test.cpu 1` with
+`-test.count 200` failed the `waive=true` subtest 200 of 200 times, and a second run in
+the same process failed on its first iteration. The `waive=false` subtest always passed.
+A temporary print confirmed it: when the internal page was judged, both archives showed
+`reserved=false`, and their floors were already known.
+
+The fix fixes the round's participant pool when the round starts. `ExecState` records the
+first `maxParticipants` routed upstreams (`consensus.participantPool`, set in
+`consensus/executor.go` `Run`, next to `SetMissingDataAbstainers`). `deeperFloorSelected`
+reads that pool through `ExecState.ConsensusParticipant` instead of reservation. Membership
+no longer depends on which slot has drawn yet. With no pool set, a round counts no deeper
+participant, so the old data vote is the fallback.
+
+Reproduction after the fix: 250 runs at `-test.cpu 1` and 250 at `-test.cpu 4`, run at the
+same time, 0 failures.

@@ -117,3 +117,42 @@ func TestReorderForParticipantQuota(t *testing.T) {
 		require.Equal(t, []string{"a", "b"}, idsOf(reorderForParticipantQuota(ups, reqs)))
 	})
 }
+
+// The pool is the first maxParticipants routed upstreams, the ones the slots
+// draw. A zero or negative maxParticipants still spawns one slot, so the pool
+// keeps one.
+func TestParticipantPool(t *testing.T) {
+	ups := quotaUps(
+		struct {
+			id   string
+			tags []string
+		}{"a", nil},
+		struct {
+			id   string
+			tags []string
+		}{"b", nil},
+		struct {
+			id   string
+			tags []string
+		}{"c", nil},
+	)
+	for _, tc := range []struct {
+		name string
+		max  int
+		want []string
+	}{
+		{"fewer slots than upstreams", 2, []string{"a", "b"}},
+		{"slots cover every upstream", 5, []string{"a", "b", "c"}},
+		{"zero slots still keeps the first", 0, []string{"a"}},
+		{"negative slots still keeps the first", -3, []string{"a"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := participantPool(ups, tc.max)
+			require.Len(t, pool, len(tc.want))
+			for _, id := range tc.want {
+				require.Contains(t, pool, id)
+			}
+		})
+	}
+	require.Empty(t, participantPool(nil, 3), "no routed upstreams, no pool")
+}
