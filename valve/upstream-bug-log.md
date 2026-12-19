@@ -8316,18 +8316,32 @@ Docker, which this machine does not run. The rest of `data` passes with them ski
 
 ## 218. `TestAdminApi_ApiKeyLifecycle` gets 404 on its first network call when `rpc1` does not register within 30 s
 
-**Status:** open. Not fixed. Upstream `main` has the same code: `upstream/registry.go` returns `NewErrNetworkNotSupported` on the same two paths, and `erpc/admin_api_test.go` has the same test.
+**Status: FIXED in the fork.** `ProjectsRegistry.BootstrapAndWait` returned on the first project that failed, so the other project never registered its upstreams. The fix runs every project and returns the first error. Upstream `main` has no `BootstrapAndWait` at all, so this trigger is fork-only. The shared 404 path (`upstream/registry.go`, `ErrNetworkNotSupported`) is the same code upstream, and it is what the client sees.
 
-Symptom: the consumer request on `key-6` (`erpc/admin_api_test.go:214`) returns 404, and so do the memory-key request (`:218`) and the updated-key request (`:252`). The 404 is `network 'evm:123' is not supported`. Each failing iteration takes about 31 s, which is the registry's 30 s wait, and then returns the 404.
+Symptom: the consumer request on `key-6` (`erpc/admin_api_test.go:214`) returns 404, and so do the memory-key request (`:218`) and the updated-key request (`:252`). The 404 is `network 'evm:123' is not supported`, after about 31 s.
 
-Rate: 2 failing iterations in 80 at `-test.cpu 4` with two copies running at once (`-test.count 40` each), with debug logging on. The original report counted 7 in 600 at the same settings.
+Rates. Before the fix: 16 failing iterations in 124, at `-test.cpu 4` with four copies at once (`-test.count 150` each, `LOG_LEVEL=warn`, a build that only logged the project order). The earlier report was 2 in 80 at two copies. After the fix: 0 failing in 600 (`-test.count 300` in each of two copies at once, `-test.cpu 4`, `LOG_LEVEL=warn`, the final test binary).
 
-What is established:
+Every failing iteration visited `open_project` first. None of the 108 passing iterations did.
 
-- Registry state at the 404: no task is listed (`RangeTaskStates` is empty) and `upstreams=0`. The "all providers terminal" test is true because no provider task exists at that moment.
-- `rpc1`'s own `eth_chainId` probe succeeds in the failing iteration (`err=nil`, chain 123). The probe repeats about every 2.5 s, so `rpc1` bootstrap keeps retrying after a success. Something after the chain ID step fails or is dropped, and `rpc1` never enters `networkUpstreams`. Not yet identified.
-- The chain 123 public list adds a second provider. Its upstream (`public-evm:123-https://rpc.fusespark.io`) sends real requests, and gock refuses them with `gock: cannot match any request`. Each failing iteration logs about 49 of these. This is a fixture gap: the test does not mock that host. It is not the 404 cause on its own, because the same host is also in passing iterations.
+Mechanism, with evidence:
 
-Mock or product: not decided. The gock state is not shared across processes, and the mock for `rpc1` answers `eth_chainId` correctly. The remaining question is why a successful `rpc1` bootstrap does not register.
+- The fixture (`erpc/http_server_test.go`, `createServerTestFixtures`) calls `erpcInstance.BootstrapAndWait(ctx)` and ignores the error.
+- `erpc/projects_registry.go` `BootstrapAndWait` (old code) looped over `preparedProjects` and returned on the first error.
+- `open_project` has no upstreams. Its public provider is cold (`vendor remote-data cache not yet populated`, `thirdparty/remote_cache.go:85`), so its `PrepareUpstreamsForNetwork` waits the full 30 s and returns `ErrNetworkInitializing`. The loop returned there, and `test_project` never ran its bootstrap, so no task was ever created for `rpc1`.
+- At the 404, the registry state matches the earlier note: no task, no upstream. The first request sees no provider task and returns `ErrNetworkNotSupported` at once (`upstream/registry.go:357`). The total is about 31 s.
+- Go randomizes the start of a map walk. With two entries in one bucket, the other order happens about one time in eight, which fits 16 in 124.
 
-Next step: log each step after `detectFeatures` for `rpc1` in a failing iteration, then decide. If a configured network that is still starting answers 404 for the whole wait, the message reads as permanent. That is a product question, and it is not changed here.
+Correction to the earlier note: `rpc1`'s chain ID probe did not succeed in a failing iteration, because `rpc1` was never bootstrapped. The retries every few seconds belong to `open_project`'s public provider (`rpc.fusespark.io`), at intervals of about 3 s, 4.5 s, 6.75 s, 10 s, and 15 s.
+
+Verdict: product, in the fork's `BootstrapAndWait` contract, which says every project settles. The fixture uses it correctly.
+
+Fix: `erpc/projects_registry.go`, `ProjectsRegistry.BootstrapAndWait` runs every project and returns the first error. The error values are unchanged.
+
+Test: `erpc/projects_bootstrap_test.go`, `TestProjectsRegistry_BootstrapAndWaitRegistersEveryProjectWhenOneFails`. It fails on the old code in 10 of 10 attempts (`Condition never satisfied`, 5 s each) and passes in about 5 s on the fix. It runs 10 fresh instances, because the visit order is random.
+
+Not changed, open: `erpc/projects.go` `PreparedProject.BootstrapAndWait` has the same early return between its upstream step and its network step. No test has shown it yet.
+
+Not changed, open: the fixture's `rpc.fusespark.io` provider host is not mocked, so gock refuses about 49 requests per failing iteration. This is a fixture gap, not the cause.
+
+Upstream: `upstream/main` has no `BootstrapAndWait` (checked with `git show upstream/main:erpc/projects_registry.go` and `upstream/registry.go`). Its fixtures call the fire-and-forget `Bootstrap` (`erpc/http_server_test.go:117`), which has no early return. So upstream does not have this trigger.
