@@ -261,8 +261,10 @@ func TestSvm_Consensus_MissingData_ShortSignaturePageAbstains(t *testing.T) {
 			before := svmWaived(net, "missing_data")
 			resp, err := svmWaiverForward(t, ctx, net,
 				`{"jsonrpc":"2.0","id":1,"method":"getSignaturesForAddress","params":["addr",{"limit":5}]}`)
+			// A round may end before a slot draws its upstream (entry 216), so an
+			// upstream may be asked zero times. None may be asked twice.
 			for _, u := range ups {
-				assert.Equal(t, int32(1), u.calls["getSignaturesForAddress"].Load(), "%s answers its own slot once", u.id)
+				assert.LessOrEqual(t, u.calls["getSignaturesForAddress"].Load(), int32(1), "%s is asked at most once", u.id)
 			}
 			if !waive {
 				require.Error(t, err, "without the waiver the short pages vote data against the deeper page")

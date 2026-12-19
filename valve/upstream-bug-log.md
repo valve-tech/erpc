@@ -8258,7 +8258,7 @@ larger change than the race fix, so it is logged here and not widened into that 
 
 ## 216. A consensus round can end before every slot draws its upstream, and the Svm waiver test assumes all four answer
 
-**Status:** open. Found while checking entry 213. Not fixed. Upstream `main` has the same round logic.
+**Status: FIXED in the fork (test side).** The Svm waiver test asserts that no upstream is asked twice, not that each one is asked. The check is `assert.LessOrEqual` in `TestSvm_Consensus_MissingData_ShortSignaturePageAbstains` (`erpc/svm_consensus_history_waiver_test.go`). Upstream `main` has the same round logic, so the product is unchanged. Not reported upstream.
 
 The Svm waiver test `TestSvm_Consensus_MissingData_ShortSignaturePageAbstains`
 (`erpc/svm_consensus_history_waiver_test.go`) asserts that each of its four upstreams answers its own
@@ -8267,8 +8267,12 @@ slot once. A round can finish before the last slot draws (the round's early exit
 In the cpu 4 runs, the base build failed this count 1 time in 250. The round-two build failed it 2 times
 in 250. An early end also explains the remaining dispute in entry 213, where `archive-b` never drew.
 
-Open: decide whether the early exit should wait for slots that have not drawn yet, or whether the test
-should assert only the slots that drew. The first changes round timing, so it is a product decision.
+Verified: in the base build, cpu 4, 500 runs (two copies, `-test.count 250`), the one failing round reported
+`archive-b answers its own slot once` with `actual: 0`. No upstream was asked twice, so the early end is the whole cause.
+
+Decision: the round timing stays as it is. The test now asserts that no upstream is asked more than once (`LessOrEqual`).
+A double draw still fails the test. It does not require that every slot draw, because the round does not promise that.
+After the change: 0 failures in 500 runs at `-test.cpu 4` (two copies, `-test.count 250`). Before it: 1 failing round in 500 in the same setup.
 
 ## 217. A stale or self-sent echo of the current value clears a held large rollback, so a real drop is refused
 
@@ -8312,3 +8316,35 @@ and the cov poller tests.
 
 Not run here: the `data` tests backed by containers (DynamoDB, Postgres, and real Redis) need
 Docker, which this machine does not run. The rest of `data` passes with them skipped.
+
+## 218. `TestAdminApi_ApiKeyLifecycle` gets 404 on its first network call when `rpc1` does not register within 30 s
+
+**Status: FIXED in the fork.** `ProjectsRegistry.BootstrapAndWait` returned on the first project that failed, so the other project never registered its upstreams. The fix runs every project and returns the first error. Upstream `main` has no `BootstrapAndWait` at all, so this trigger is fork-only. The shared 404 path (`upstream/registry.go`, `ErrNetworkNotSupported`) is the same code upstream, and it is what the client sees.
+
+Symptom: the consumer request on `key-6` (`erpc/admin_api_test.go:214`) returns 404, and so do the memory-key request (`:218`) and the updated-key request (`:252`). The 404 is `network 'evm:123' is not supported`, after about 31 s.
+
+Rates. Before the fix: 16 failing iterations in 124, at `-test.cpu 4` with four copies at once (`-test.count 150` each, `LOG_LEVEL=warn`, a build that only logged the project order). The earlier report was 2 in 80 at two copies. After the fix: 0 failing in 600 (`-test.count 300` in each of two copies at once, `-test.cpu 4`, `LOG_LEVEL=warn`, the final test binary).
+
+Every failing iteration visited `open_project` first. None of the 108 passing iterations did.
+
+Mechanism, with evidence:
+
+- The fixture (`erpc/http_server_test.go`, `createServerTestFixtures`) calls `erpcInstance.BootstrapAndWait(ctx)` and ignores the error.
+- `erpc/projects_registry.go` `BootstrapAndWait` (old code) looped over `preparedProjects` and returned on the first error.
+- `open_project` has no upstreams. Its public provider is cold (`vendor remote-data cache not yet populated`, `thirdparty/remote_cache.go:85`), so its `PrepareUpstreamsForNetwork` waits the full 30 s and returns `ErrNetworkInitializing`. The loop returned there, and `test_project` never ran its bootstrap, so no task was ever created for `rpc1`.
+- At the 404, the registry state matches the earlier note: no task, no upstream. The first request sees no provider task and returns `ErrNetworkNotSupported` at once (`upstream/registry.go:357`). The total is about 31 s.
+- Go randomizes the start of a map walk. With two entries in one bucket, the other order happens about one time in eight, which fits 16 in 124.
+
+Correction to the earlier note: `rpc1`'s chain ID probe did not succeed in a failing iteration, because `rpc1` was never bootstrapped. The retries every few seconds belong to `open_project`'s public provider (`rpc.fusespark.io`), at intervals of about 3 s, 4.5 s, 6.75 s, 10 s, and 15 s.
+
+Verdict: product, in the fork's `BootstrapAndWait` contract, which says every project settles. The fixture uses it correctly.
+
+Fix: `erpc/projects_registry.go`, `ProjectsRegistry.BootstrapAndWait` runs every project and returns the first error. The error values are unchanged.
+
+Test: `erpc/projects_bootstrap_test.go`, `TestProjectsRegistry_BootstrapAndWaitRegistersEveryProjectWhenOneFails`. It fails on the old code in 10 of 10 attempts (`Condition never satisfied`, 5 s each) and passes in about 5 s on the fix. It runs 10 fresh instances, because the visit order is random.
+
+Not changed, open: `erpc/projects.go` `PreparedProject.BootstrapAndWait` has the same early return between its upstream step and its network step. No test has shown it yet.
+
+Not changed, open: the fixture's `rpc.fusespark.io` provider host is not mocked, so gock refuses about 49 requests per failing iteration. This is a fixture gap, not the cause.
+
+Upstream: `upstream/main` has no `BootstrapAndWait` (checked with `git show upstream/main:erpc/projects_registry.go` and `upstream/registry.go`). Its fixtures call the fire-and-forget `Bootstrap` (`erpc/http_server_test.go:117`), which has no early return. So upstream does not have this trigger.
