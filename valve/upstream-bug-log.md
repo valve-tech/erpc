@@ -8152,36 +8152,117 @@ unconfirmed timed-out or transport-failed send answers -32000 with the message
 
 Not reported upstream yet. The same code is in upstream.
 
+
 ## 213. A short signature page votes as data when its deeper archive is in the round but not yet drawn
 
-**Status: FIXED in the fork.** `TestPostForward_HistorySweep_ConsensusSlotScopedToRound`
-(`architecture/svm/history_sweep_test.go`, case "not yet drawn") and `TestParticipantPool`
-(`consensus/quota_test.go`) pin it. `TestSvm_Consensus_MissingData_ShortSignaturePageAbstains`
-(`erpc/svm_consensus_history_waiver_test.go`) is the end-to-end check. Upstream `main` (checked
-at `upstream/main`) has the same sweep (`architecture/svm/history_sweep.go`, `r.Reserved(other)`).
-Not reported upstream.
+**Status: FIXED in the fork.** `TestPostForward_HistorySweep_RoundParticipantStates`
+(`architecture/svm/history_sweep_test.go`) pins the four participant states, and
+`TestPostForward_HistorySweep_ConsensusSlotScopedToRound` keeps the round scoping.
+`TestParticipantPool` (`consensus/quota_test.go`) pins the pool. The end-to-end check is
+`TestSvm_Consensus_MissingData_ShortSignaturePageAbstains` (`erpc/svm_consensus_history_waiver_test.go`).
+Upstream `main` (checked at `upstream/main`) has the same sweep (`architecture/svm/history_sweep.go`,
+`r.Reserved(other)`). Not reported upstream.
 
 The short-page verdict (`signaturesForAddressShortPageToMissingData`, `architecture/svm/history_sweep.go`)
 asks `deeperFloorSelected` whether another participant of the same consensus round holds a
-deeper ledger floor. Inside a round, `deeperFloorSelected` skipped every other upstream
-that was not `Reserved`. A participant slot draws its upstream in its own goroutine
-(`consensus/executor.go`, `executeParticipant`), so an archive slot that had not drawn yet
-was not reserved. The internal slot answered first, its short page found no deeper
-participant, and the page voted as data. The round then failed with
-`ErrConsensusCompositionDispute`, because the waiver never saw a MissingData abstention.
+deeper ledger floor. Inside a round the old check skipped every other upstream that was not
+`Reserved`. A participant slot draws its upstream in its own goroutine (`consensus/executor.go`,
+`executeParticipant`), so an archive slot that had not drawn yet was not reserved. The internal
+slot answered first, its short page found no deeper participant, and the page voted as data. The
+round then failed with `ErrConsensusCompositionDispute`, because the waiver never saw a MissingData
+abstention.
 
 The failure depends on which slot runs first. In the reproduction, `-test.cpu 1` with
-`-test.count 200` failed the `waive=true` subtest 200 of 200 times, and a second run in
-the same process failed on its first iteration. The `waive=false` subtest always passed.
-A temporary print confirmed it: when the internal page was judged, both archives showed
-`reserved=false`, and their floors were already known.
+`-test.count 200` failed the `waive=true` subtest 200 of 200 times, and a second run in the same
+process failed on its first iteration. The `waive=false` subtest always passed. A temporary print
+showed that when the internal page was judged, both archives showed `reserved=false` and their
+floors were already known.
 
-The fix fixes the round's participant pool when the round starts. `ExecState` records the
-first `maxParticipants` routed upstreams (`consensus.participantPool`, set in
-`consensus/executor.go` `Run`, next to `SetMissingDataAbstainers`). `deeperFloorSelected`
-reads that pool through `ExecState.ConsensusParticipant` instead of reservation. Membership
-no longer depends on which slot has drawn yet. With no pool set, a round counts no deeper
-participant, so the old data vote is the fallback.
+The fix fixes the round's participant pool when the round starts. `ExecState` records the first
+`maxParticipants` routed upstreams (`consensus.participantPool`, set in `consensus/executor.go`
+`Run`, beside `SetMissingDataAbstainers`). `deeperFloorSelected` then counts another upstream when
+`roundParticipant` says it can still answer: it is reserved (in flight, or answered for good), or it
+is in the pool and not yet drawn (`Untried`). A retryable miss stores its error and releases the
+reservation, so it stops counting. A replacement that a slot draws from past the pool counts once
+it is reserved, because `NextUpstream` draws round-robin over the whole routed list. With no pool
+set, a round counts no deeper participant, so the old data vote is the fallback.
 
-Reproduction after the fix: 250 runs at `-test.cpu 1` and 250 at `-test.cpu 4`, run at the
-same time, 0 failures.
+The check order matters: `roundParticipant` tests untried first, then reserved. An upstream moves
+untried, then reserved, then released or answered, so a draw between two reads is seen by the second.
+
+Cancelled attempts: `MarkUpstreamCompleted` stores the error and releases the reservation under one
+lock, so no reader sees a failed upstream as untried and reserved at once. A cancelled attempt
+(`ErrEndpointRequestCanceled`) releases without storing an error, so it reads as untried again. A
+live slot can redraw it: a hedge loser cancelled inside a slot (`erpc/networks.go`, hedge path) leaves
+the slot running. Such an upstream can still answer, so counting it is correct. Once the round ends,
+no judgment is made.
+
+Residual gap: a replacement past the pool that no slot has drawn yet is not counted until it is
+drawn. Closing it needs the draws to finish before any slot judges its answer.
+
+Reproduction before the fix: `-test.cpu 1`, `-test.count 200` failed the `waive=true` subtest 200 of
+200 times. `-test.cpu 4`, 250 runs, base build: 166 composition disputes.
+
+Reproduction after the fix (round two, with the Untried-first order): `-test.cpu 1`, 250 runs: 0
+failures. `-test.cpu 4`, 250 runs, run at the same time: 1 composition dispute. The dispute is a
+different round shape: the round ended before the fourth slot drew, so only `archive-a` answered
+deep. A separate failure, the test's "answers its own slot once" count, also appeared twice in 250 at
+cpu 4 after the fix and once in 250 on the base build. That residual is logged as entry 216. The 500-run
+target is not met cleanly: 1 dispute and 2 call-count failures in the cpu 4 set.
+
+Race (`-race`) on `architecture/svm` and `consensus`: passes.
+
+
+## 214. The Shim lagging-upstream subtest fails on its credit and billing counts when the upstreams route in the other order
+
+**Status:** open. No fix is committed. The subtest is `TestNetworkQuery_Shim/a_lagging_upstream's_null_never_hides_an_available_block`
+(`erpc/networks_query_test.go`). Upstream `main` has the same test (`erpc/networks_query_test.go`).
+
+Symptom: the assertions on `X-ERPC-Billable` (line 648, expected `3`, got `4`) and `X-ERPC-Credits`
+(line 649, expected `rpc1=1;rpc2=3`, got `rpc1=3;rpc2=1`) fail. The block, cursor, and lagged-upstream
+assertions pass in every failing run.
+
+Reproduction on the base build (`fb7de217`), `-test.count 200` at `-test.cpu 1,2,4` in one process:
+219 of 600 runs failed. At `-test.cpu 1`, with the registry order logged, 12 of 12 runs failed.
+
+Cause, not yet fully established. The test network has no policy engine: `NewNetwork(..., mt, nil)`
+passes a nil policy engine. The earlier theory, a background re-rank in the policy engine, is wrong.
+`setupQueryTestNetwork` pins the registry order to `rpc2, rpc1` before every forward, and the log
+confirms it. The order changes inside `Network.Forward`, in the per-sub-request routing (head
+partition and `headFirst`, `erpc/networks.go`). Which upstream comes first then varies with timing.
+A pin on the test side does not reach this path, so an attempted pin was a no-op and was reverted.
+
+Product question, open: with `rpc1` first, the block results are still correct, but the query makes
+4 billable sub-requests instead of 3 and splits the credits 3 and 1. The extra sub-request is not
+identified yet. If it is a real probe, the test's billing expectation is wrong. If it is an
+overcount, billing depends on route order, which is a product bug.
+
+Next step: log which block each upstream is asked for, in each order, to name the extra sub-request.
+
+## 215. A deeper participant that fails after the shallow page abstained still lets the abstention release the quota
+
+**Status:** open. Not fixed, and not in the fork commit. Upstream `main` has the same sweep (`architecture/svm/history_sweep.go`).
+
+The short-page verdict is taken once, when the shallow response is judged. If a deeper participant
+is still in flight then, the shallow page abstains as MissingData. If that deeper participant then fails
+retryably, nothing revisits the abstention. `missingDataWaivedQuotas` (`consensus/executor.go`) can count
+the abstention and waive the shallow quota although no deeper answer will come.
+
+This is in the base `fb7de217` too, since its check (`Reserved` at judgment time) has the same timing.
+The `c2ed67e9` pool check and the round-two check do not change it. Found by code reading. Not yet
+reproduced by a test. Fixing it would need the round to re-check abstentions after its last attempt, a
+larger change than the race fix, so it is logged here and not widened into that commit.
+
+## 216. A consensus round can end before every slot draws its upstream, and the Svm waiver test assumes all four answer
+
+**Status:** open. Found while checking entry 213. Not fixed. Upstream `main` has the same round logic.
+
+The Svm waiver test `TestSvm_Consensus_MissingData_ShortSignaturePageAbstains`
+(`erpc/svm_consensus_history_waiver_test.go`) asserts that each of its four upstreams answers its own
+slot once. A round can finish before the last slot draws (the round's early exit, `idleThrough` in
+`consensus/executor.go`, or the wait cap). Then that upstream records no call, and the assertion fails.
+In the cpu 4 runs, the base build failed this count 1 time in 250. The round-two build failed it 2 times
+in 250. An early end also explains the remaining dispute in entry 213, where `archive-b` never drew.
+
+Open: decide whether the early exit should wait for slots that have not drawn yet, or whether the test
+should assert only the slots that drew. The first changes round timing, so it is a product decision.

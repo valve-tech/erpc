@@ -140,14 +140,11 @@ func anyMissingDataWaiverOptIn(reqs []*common.ConsensusRequiredParticipant) bool
 	return false
 }
 
-// missingDataAbstainers is the set of ids of ups that sit in a quota opting
-// into the MissingData waiver: a MissingData vote from one of them can be
-// released, so it may abstain instead of voting incomplete data. Nil when
-// none do.
 // participantPool returns the ids of the upstreams a round of maxParticipants
-// slots draws, in routed order: the first maxParticipants of ups, and at least
-// one, matching how the executor spawns slots. The round fixes this pool before
-// any slot answers, so a slot judging its answer sees the whole round.
+// slots draws first, in routed order: the first maxParticipants of ups, and at
+// least one, matching how the executor spawns slots. The round fixes this pool
+// before any slot answers. Later draws can reach past it after a failure, and
+// those replacements are seen once they are reserved (see roundParticipant).
 func participantPool(ups []common.Upstream, maxParticipants int) map[string]struct{} {
 	size := max(maxParticipants, 1)
 	pool := make(map[string]struct{}, min(len(ups), size))
@@ -157,6 +154,10 @@ func participantPool(ups []common.Upstream, maxParticipants int) map[string]stru
 	return pool
 }
 
+// missingDataAbstainers is the set of ids of ups that sit in a quota opting
+// into the MissingData waiver: a MissingData vote from one of them can be
+// released, so it may abstain instead of voting incomplete data. Nil when
+// none do.
 func missingDataAbstainers(reqs []*common.ConsensusRequiredParticipant, ups []common.Upstream) map[string]struct{} {
 	var out map[string]struct{}
 	for _, u := range ups {

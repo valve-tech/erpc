@@ -219,10 +219,9 @@ func OrderByHistoryDepth(ups []common.Upstream, sameTier func(a, b common.Upstre
 // upstream at the pool's deepest floor, or one whose floor is unobserved, has
 // the final word.
 //
-// On a consensus slot the peers are the round's own: upstreams r holds
-// (Reserved). A deeper upstream outside the round never answers it, so its
-// floor must not turn the round's data votes into abstentions. A deeper
-// participant that failed retryably is released and stops counting.
+// On a consensus slot the peers are the round's own participants (see
+// roundParticipant). A deeper upstream outside the round never answers it, so
+// its floor must not turn the round's data votes into abstentions.
 func deeperFloorSelected(ctx context.Context, u common.Upstream, r *common.NormalizedRequest) bool {
 	floor, known := upstreamFloor(u)
 	if !known {
@@ -233,7 +232,7 @@ func deeperFloorSelected(ctx context.Context, u common.Upstream, r *common.Norma
 		if other == u {
 			continue
 		}
-		if inRound && !r.ExecState().ConsensusParticipant(other.Id()) {
+		if inRound && !roundParticipant(r, other) {
 			continue
 		}
 		if f, ok := upstreamFloor(other); ok && f < floor {
@@ -241,6 +240,23 @@ func deeperFloorSelected(ctx context.Context, u common.Upstream, r *common.Norma
 		}
 	}
 	return false
+}
+
+// roundParticipant reports whether other still counts as a participant of r's
+// consensus round, so its answer may yet arrive. It counts when it is in flight
+// or answered for good (reserved), or when it is in the round's pool and not
+// yet drawn (untried). A retryable miss stores its error and releases the
+// reservation, and a skip stores its error too, so neither counts. A replacement
+// drawn from past the pool counts once reserved, because NextUpstream draws
+// round-robin over the whole routed list, not only the pool.
+func roundParticipant(r *common.NormalizedRequest, other common.Upstream) bool {
+	// Untried first, then Reserved: an upstream moves untried -> reserved ->
+	// released or answered, so a draw that lands between the two reads is seen
+	// by Reserved. Reversing the order would miss an attempt in flight.
+	if r.ExecState().ConsensusParticipant(other.Id()) && r.Untried(other) {
+		return true
+	}
+	return r.Reserved(other)
 }
 
 func upstreamFloor(u common.Upstream) (int64, bool) {

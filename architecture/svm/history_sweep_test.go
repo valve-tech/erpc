@@ -342,3 +342,81 @@ func TestPostForward_HistorySweep_ConsensusSlotScopedToRound(t *testing.T) {
 		}
 	}
 }
+
+// A round's participant counts toward the deeper-floor check while it can still
+// answer: drawn and in flight, answered for good, or in the pool and not yet
+// drawn. A retryable miss releases it and stores its error, so it stops
+// counting. A slot can also draw a replacement from past the pool after a
+// failure, and that replacement counts once it is drawn.
+func TestPostForward_HistorySweep_RoundParticipantStates(t *testing.T) {
+	t.Parallel()
+	ctx := common.WithConsensusSlot(context.Background())
+	h := &SvmArchitectureHandler{}
+	net := &fakeNetwork{cfg: &common.NetworkConfig{Architecture: common.ArchitectureSvm}}
+	pruned := upstreamWithFloor("pruned", 300000, 200000, true)
+	archive := upstreamWithFloor("archive", 300000, 0, true)
+	replacement := upstreamWithFloor("replacement", 300000, 0, true)
+
+	for _, tc := range []struct {
+		name string
+		// pool is the round's fixed participant pool.
+		pool []string
+		// setup prepares the round after the pool is set.
+		setup       func(t *testing.T, req *common.NormalizedRequest)
+		wantMissing bool
+	}{
+		{
+			name:        "in the pool and not yet drawn",
+			pool:        []string{"pruned", "archive"},
+			setup:       func(*testing.T, *common.NormalizedRequest) {},
+			wantMissing: true,
+		},
+		{
+			name: "drawn and in flight",
+			pool: []string{"pruned", "archive"},
+			setup: func(t *testing.T, req *common.NormalizedRequest) {
+				require.True(t, req.ReserveUpstream(archive))
+			},
+			wantMissing: true,
+		},
+		{
+			name: "failed retryably and released",
+			pool: []string{"pruned", "archive"},
+			setup: func(t *testing.T, req *common.NormalizedRequest) {
+				require.True(t, req.ReserveUpstream(archive))
+				req.MarkUpstreamCompleted(context.Background(), archive, nil,
+					common.NewErrEndpointServerSideException(nil, nil, 500))
+			},
+			wantMissing: false,
+		},
+		{
+			name: "replacement drawn from past the pool",
+			pool: []string{"pruned"},
+			setup: func(t *testing.T, req *common.NormalizedRequest) {
+				require.True(t, req.ReserveUpstream(replacement))
+			},
+			wantMissing: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			req := reqOf(t, "getSignaturesForAddress", `["addr",{"limit":5}]`)
+			req.SetUpstreams([]common.Upstream{archive, pruned, replacement})
+			req.ExecState().SetMissingDataAbstainers(map[string]struct{}{"pruned": {}})
+			pool := map[string]struct{}{}
+			for _, id := range tc.pool {
+				pool[id] = struct{}{}
+			}
+			req.ExecState().SetConsensusParticipants(pool)
+			require.True(t, req.ReserveUpstream(pruned))
+			tc.setup(t, req)
+			rs, err := h.HandleUpstreamPostForward(ctx, net, pruned, req, resultResp(t, req, sigPage(2)), nil, false)
+			if tc.wantMissing {
+				require.True(t, common.HasErrorCode(err, common.ErrCodeEndpointMissingData), "got %v", err)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, rs)
+		})
+	}
+}

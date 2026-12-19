@@ -448,7 +448,8 @@ func (s *ExecState) SetConsensusParticipants(ids map[string]struct{}) {
 }
 
 // ConsensusParticipant reports whether upstreamId is in the consensus round's
-// participant pool, whether or not a slot has drawn it yet.
+// participant pool, whether or not a slot has drawn it yet. It does not say the
+// upstream still can answer: callers check the request's draw state too.
 func (s *ExecState) ConsensusParticipant(upstreamId string) bool {
 	if s == nil {
 		return false
