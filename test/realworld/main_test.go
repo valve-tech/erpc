@@ -92,6 +92,14 @@ var raceBuild = os.Getenv("REALWORLD_RACE") == "1"
 const oldImageRef = "3460a579"
 
 func TestMain(m *testing.M) {
+	if os.Getenv(reaperEnv) == "1" {
+		runReaper(os.Stdin)
+		os.Exit(0)
+	}
+	if err := startReaper(); err != nil {
+		fmt.Fprintln(os.Stderr, "realworld: starting the process reaper failed:", err)
+		os.Exit(1)
+	}
 	if _, err := exec.LookPath("redis-server"); err != nil {
 		fmt.Fprintln(os.Stderr, "realworld: redis-server not found in PATH; install it (macOS: brew install redis; Debian: apt install redis-server)")
 		os.Exit(1)
@@ -142,6 +150,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "realworld: built %s from %s in %s\n", oldBin, oldImageRef, time.Since(start).Round(time.Second))
 	}
 	code := m.Run()
+	stopReaper()
 	_ = os.RemoveAll(dir)
 	os.Exit(code)
 }
