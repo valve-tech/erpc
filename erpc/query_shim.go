@@ -883,9 +883,12 @@ func hexQuantity(n uint64) string {
 // answer (an upstream that lags and does not have the block yet) is asked
 // once more of every other upstream that takes the method, so a lagging
 // upstream never hides an available block; that answer stands, error or
-// not, unless the error too says the block is missing. The upstream that answers with data becomes the pin in place of one
-// that failed or lagged, and a pin that answered null when no other upstream
-// had data is dropped. The consistency checks guard what comes back.
+// not, unless the error too says the block is missing. The null and its
+// re-ask bill one unit together: the re-ask bills nothing when the null
+// already billed. The upstream that answers with data becomes the pin in
+// place of one that failed or lagged, and a pin that answered null when no
+// other upstream had data is dropped. The consistency checks guard what
+// comes back.
 func (qe *EvmQueryExecutor) forwardSubrequest(ctx context.Context, pg *shimPageState, method string, params []interface{}) ([]byte, error) {
 	pin := pg.pin()
 	if pin != "" && !qe.anyUpstreamHandles(ctx, method, func(id string) bool { return id == pin }) {
@@ -893,16 +896,16 @@ func (qe *EvmQueryExecutor) forwardSubrequest(ctx context.Context, pg *shimPageS
 		// or a method it reported unsupported): a pinned attempt is wasted.
 		pin = ""
 	}
-	result, served, err := qe.forwardOnce(ctx, pg, method, params, pin)
+	result, served, billable, err := qe.forwardOnce(ctx, pg, method, params, pin, subrequestBilling{})
 	if err != nil && pin != "" && ctx.Err() == nil {
-		result, served, err = qe.forwardOnce(ctx, pg, method, params, "")
+		result, served, billable, err = qe.forwardOnce(ctx, pg, method, params, "", subrequestBilling{})
 	}
 	if err != nil {
 		return nil, err
 	}
 	if isJSONNull(result) && pinnable(served) && ctx.Err() == nil &&
 		qe.anyUpstreamHandles(ctx, method, func(id string) bool { return id != served }) {
-		other, otherServed, err := qe.forwardOnce(ctx, pg, method, params, "!"+served)
+		other, otherServed, _, err := qe.forwardOnce(ctx, pg, method, params, "!"+served, subrequestBilling{nullAlreadyBilled: billable})
 		// The others lack the block too (null, or an error saying so): the
 		// null stands, and the lagging pin goes.
 		if isJSONNull(other) || common.HasErrorCode(err, common.ErrCodeEndpointMissingData, common.ErrCodeUpstreamBlockUnavailable) {
@@ -941,17 +944,26 @@ func isJSONNull(result []byte) bool {
 	return bytes.Equal(bytes.TrimSpace(result), []byte("null"))
 }
 
-// forwardOnce returns the result and the id of the upstream that served it
-// ("" when it came from the cache). Each call, a retry or re-ask included,
-// bills into the parent as the same call sent by a client would.
-func (qe *EvmQueryExecutor) forwardOnce(ctx context.Context, pg *shimPageState, method string, params []interface{}, pin string) ([]byte, string, error) {
+// subrequestBilling tells forwardOnce what a call's billable unit already
+// covers.
+type subrequestBilling struct {
+	// nullAlreadyBilled is set on a re-ask after a null that billed: the null
+	// and the re-ask are one unit, so the re-ask does not bill again.
+	nullAlreadyBilled bool
+}
+
+// forwardOnce returns the result, the id of the upstream that served it
+// ("" when it came from the cache), and whether the call billed. Each call
+// bills into the parent as the same call sent by a client would, except a
+// re-ask that billing.nullAlreadyBilled covers.
+func (qe *EvmQueryExecutor) forwardOnce(ctx context.Context, pg *shimPageState, method string, params []interface{}, pin string, billing subrequestBilling) ([]byte, string, bool, error) {
 	ctx, span := common.StartDetailSpan(ctx, "Query.ForwardSubrequest")
 	defer span.End()
 	span.SetAttributes(attribute.String("subrequest.method", method), attribute.String("subrequest.pin", pin))
 
 	jrq := common.NewJsonRpcRequest(method, params)
 	if err := jrq.SetID(util.RandomID()); err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	req := common.NewNormalizedRequestFromJsonRpcRequest(jrq)
 	req.SetNetwork(qe.network)
@@ -970,12 +982,13 @@ func (qe *EvmQueryExecutor) forwardOnce(ctx context.Context, pg *shimPageState, 
 		req.SetDirectives(d)
 	}
 	resp, err := qe.network.Forward(ctx, req)
+	billable := !billing.nullAlreadyBilled && isBillableResult(ctx, resp, err)
 	if qe.parent != nil {
-		qe.parent.ExecState().RecordSubrequest(method, isBillableResult(ctx, resp, err), req.ExecState())
+		qe.parent.ExecState().RecordSubrequest(method, billable, req.ExecState())
 	}
 	if err != nil {
 		common.SetTraceSpanError(span, err)
-		return nil, "", err
+		return nil, "", billable, err
 	}
 	served := ""
 	if !resp.FromCache() {
@@ -986,7 +999,7 @@ func (qe *EvmQueryExecutor) forwardOnce(ctx context.Context, pg *shimPageState, 
 	result, err := parseJSONRPCResult(ctx, resp)
 	if err != nil {
 		common.SetTraceSpanError(span, err)
-		return nil, "", err
+		return nil, "", billable, err
 	}
-	return result, served, nil
+	return result, served, billable, nil
 }
