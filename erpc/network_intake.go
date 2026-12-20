@@ -30,7 +30,7 @@ type networkIntake struct {
 	nw *Network
 
 	// voteMu orders the health tracker's hash votes as accept ordered
-	// them: taken before mu, held across RecordHashVote (recordHashVote).
+	// them: taken before mu, held across accept and RecordHashVote (acceptVote).
 	voteMu sync.Mutex
 	mu     sync.Mutex
 	// last is each upstream's accepted headers, ending at its hash vote
@@ -271,7 +271,9 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 		// its head may be above it, and a re-dated report lowered the reach.
 		if p := u.EvmStatePoller(); passed && p != nil && !p.IsObjectNull() {
 			if n, c := int64(cur.Number), p.LatestBlock(); n > c || n == c && kind != evm.HeaderHeld {
-				p.ObserveHead(n, at)
+				if raise := p.HeadMove(n, at); raise != nil {
+					in.raiseHead(raise)
+				}
 			}
 		}
 		return passed
@@ -287,17 +289,26 @@ func (in *networkIntake) header(upstreamId string, sh evm.SourceHeader, kind evm
 		return false
 	}
 	// A held header raises the report and never re-dates an equal one: the
-	// counter holding its block already accepts it.
+	// counter holding its block already accepts it. The poller's gate runs
+	// first; the vote then reaches the tracker, and only then the number.
 	poller := u.EvmStatePoller()
-	if poller == nil || poller.IsObjectNull() || !(kind == evm.HeaderHeld && int64(cur.Number) <= poller.LatestBlock()) && !poller.ObserveHead(int64(cur.Number), at) {
+	if poller == nil || poller.IsObjectNull() {
 		in.count(upstreamId, "gated_identity")
 		return false
 	}
-	if !in.accept(upstreamId, sh, replay, fresh) {
+	raise := noRaise
+	if kind != evm.HeaderHeld || int64(cur.Number) > poller.LatestBlock() {
+		if raise = poller.HeadMove(int64(cur.Number), at); raise == nil {
+			in.count(upstreamId, "gated_identity")
+			return false
+		}
+	}
+	accepted := in.acceptVote(u, sh, replay, fresh)
+	in.raiseHead(raise)
+	if !accepted {
 		in.count(upstreamId, "duplicate")
 		return true
 	}
-	in.recordHashVote(u, cur, replay)
 	if stream {
 		in.noteStream(upstreamId, int64(cur.Number))
 	}
@@ -503,18 +514,43 @@ func (in *networkIntake) accept(upstreamId string, sh evm.SourceHeader, onlyNewe
 	return true
 }
 
+// acceptVote makes sh its upstream's hash vote when it moves it, and hands an
+// accepted vote to the health tracker, in one voteMu section. A raise of the
+// number (raiseHead) waits on voteMu, so the vote is with the tracker first.
+func (in *networkIntake) acceptVote(u common.Upstream, sh evm.SourceHeader, replay, fresh bool) bool {
+	in.voteMu.Lock()
+	defer in.voteMu.Unlock()
+	if !in.accept(u.Id(), sh, replay, fresh) {
+		return false
+	}
+	in.recordHashVote(u, sh.Cursor(), replay)
+	return true
+}
+
+// raiseHead runs a number raise (HeadMove) once every vote in flight is with
+// the tracker. The empty section waits out acceptVote: a duplicate of an
+// accepted header raises the number too, and must not run ahead of its vote.
+// No lock is held during the raise, which calls into the counter's callbacks.
+func (in *networkIntake) raiseHead(raise func()) {
+	in.voteMu.Lock()
+	in.voteMu.Unlock() //nolint:staticcheck // SA2001: an empty section is the barrier
+	raise()
+}
+
+// noRaise is the raise of a header that moves no number.
+func noRaise() {}
+
 // recordHashVote hands u's accepted header cur to the health tracker as its
 // hash vote, before the trackers see it, so the tracker that handles it
 // counts u as a hash voter. Two headers of u accepted at once (a push and a
 // poll) record in turn, and one that a later accept replaced records
-// nothing: the health vote never steps back behind intake's.
+// nothing: the health vote never steps back behind intake's. Caller holds
+// voteMu.
 func (in *networkIntake) recordHashVote(u common.Upstream, cur indexer.Cursor, replay bool) {
 	mt := in.nw.metricsTracker
 	if mt == nil {
 		return
 	}
-	in.voteMu.Lock()
-	defer in.voteMu.Unlock()
 	in.mu.Lock()
 	path := in.last[u.Id()]
 	current := len(path) > 0 && path[len(path)-1].cur == cur

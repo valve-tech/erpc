@@ -8357,3 +8357,70 @@ Not changed, open: `erpc/projects.go` `PreparedProject.BootstrapAndWait` has the
 Not changed, open: the fixture's `rpc.fusespark.io` provider host is not mocked, so gock refuses about 49 requests per failing iteration. This is a fixture gap, not the cause.
 
 Upstream: `upstream/main` has no `BootstrapAndWait` (checked with `git show upstream/main:erpc/projects_registry.go` and `upstream/registry.go`). Its fixtures call the fire-and-forget `Bootstrap` (`erpc/http_server_test.go:117`), which has no early return. So upstream does not have this trigger.
+
+## 219. A node's hash age can start from another node's earlier vote, so a rogue head can take the view in the gap between its number and its vote
+
+**Status: FIXED** for the gap between a header's number and its vote, in the fork. Not reported upstream. One route is still open (see Open).
+
+Symptom: `TestServedTip_StalledHeadIsBenched`, subtest "a staleness verdict ends when the node catches up, so a plausible rogue cannot keep it" (`erpc/networks_served_tip_test.go`), failed about once in 1,000 runs. The view then stood at the rogue's head, and both honest nodes stayed benched, because their hash ages never ended.
+
+Cause: intake took one accepted header in two steps. The poller raised the node's number first (`erpc/network_intake.go`), and the hash vote followed (`recordHashVote`). A read between the two saw number N with vote N-1. The tracker then started each honest vote's age at the earliest vote for N, which the rogue cast more than the freshness window W earlier. Both honest votes looked stale, Need fell to one, and the rogue alone backed the view. A duplicate of an accepted header raised the number the same way, so it opened the same gap.
+
+Fix (`erpc/network_intake.go`, `architecture/evm/evm_state_poller.go`, `common/architecture_evm.go`, `data/shared_state_variable.go`):
+
+- `HeadMove(n, at)` is the gate for a header's height n, with its evidence time `at`. It returns nil when the poller refuses n, and otherwise the move that raises the counter. It refuses in three cases: a negative height, a rise the counter would ignore (`RefusesRise`), and a major jump that fails the chain-identity check. A cordoned poller also refuses a rise. `ObserveHead` is gone: no production code called it.
+- `RefusesRise` asks the counter's own rule, `counterState.refusesRise`, which `processNewValue` also applies. The gate and the counter use one function, so they cannot disagree on a rise.
+- `acceptVote` runs `accept` and the tracker's vote in one `voteMu` section. A header the gate refuses never reaches it, so it leaves no vote.
+- `raiseHead` runs the number move after the vote. It takes and releases `voteMu` first, so a duplicate of an in-flight header cannot raise the number ahead of that vote. No lock is held during the move, which calls the counter's callbacks into the tracker.
+- Duplicate, held, and replay handling are unchanged. The same headers raise the same numbers, in a new order.
+
+Every reason the counter can refuse or hold a local rise, checked against `HeadMove`:
+
+| Counter reason (`processNewValue`, or `SuggestLatestBlock`) | Counter result | `HeadMove` agrees |
+|---|---|---|
+| Height equals the counter | No change; counter holds n | Yes, accepts |
+| Rise, evidence older than the last large drop or rewind (`takenBeforeDrop`) | Refused | Yes, refuses (`RefusesRise`) |
+| Rise, otherwise | Applied | Yes, accepts |
+| Non-positive height on a head counter | Refused; counter holds a higher value | Yes, accepts (the counter holds n, as before) |
+| Small rollback within `ignoreRollbackOf` | Ignored; counter holds a higher value | Yes, accepts |
+| Large rollback, held | Counter stays higher; holds n | Yes, accepts |
+| Large rollback, applied | Counter becomes n | Yes, accepts |
+| Cordoned poller, rise above the counter | Dropped | Yes, refuses |
+| Cordoned poller, height at or below the counter | Holds n | Yes, accepts |
+| Lower than the counter (`SuggestLatestBlock` early return) | Holds n | Yes, accepts |
+| Major jump (`SuggestLatestBlock` async path) | Verified first | Not reached: `HeadMove` runs the synchronous chain check |
+
+The stale-timestamp rule is the `takenBeforeDrop` row. Nothing else on the local path compares timestamps.
+
+The gate sees the counter's state when it runs. A rewind that lands between the gate and the move can still make the move refuse a header whose vote is already recorded. That window is a few microseconds, and it is open (see Open).
+
+Normal operation: for every accepted header, the vote reaches the tracker before the number. An age never starts at another node's vote for a number this node has not yet reported. The cost is one uncontended lock pair per header: about 34 ns on this Mac (measured). `accept` now runs under `voteMu`, which it did not before. `voteMu` is still taken before `mu`. Under contention, `raiseHead` waits for an in-flight vote, which takes as long as one tracker vote.
+
+Rejected:
+
+1. A cap on the age start at the node's own number rise (`numberRoseAt`). It was meant to stop the takeover, but it failed two checks. The leapfrog case still failed with the cap, 20 of 20 runs. After a reorg, `RewindFirstVotes` restarted the ages with the cap, so a silent node whose number kept rising became fresh again: `TestTrackerHashAge_ReorgKeepsSilentStale` fails on the cap at 0.75 s, 2 s, and 12 s blocks, and passes with the fix. An independent review also found that a silent node whose number trails by more than W is noticed up to W late. That was not measured here.
+2. One lock held across `SetLatestBlockNumber` and `RecordHashVote`. It changes the locking of every header, and it holds a lock across the counter's callbacks.
+3. Stopping the lag reference from floating on the view. It changes the view for chains that move ahead legitimately.
+
+An earlier version of this change gated on the poller's refusal only, not on the evidence time. A rewind then let stale answers take a vote the counter then ignored, so the view went back to the reverted block. `TestServedTipReorg_StaleAnswerAfterRewindVotesNothing` is the trigger, through intake: it fails on that version (2 of 2 runs) and passes on the original code and on the fix.
+
+Tests:
+
+- `erpc/networks_served_tip_race_test.go`: `TestServedTipRace_NumberBeforeVote` and `TestServedTipRace_Leapfrog` take every header through intake (`voteHead`, `voteHeadInGap`). `voteHeadInGap` holds `voteMu`. The old order raises the number and then parks on the vote, so the test's read lands in the gap every time. `TestServedTipRace_LateSecondVoter` was removed in favor of `Leapfrog`.
+  - Original code (`b6e00b4a`): 20 of 20 runs fail for each test.
+  - Branch head with the cap (`0cdcda71`): `Leapfrog` 20 of 20 fail; `NumberBeforeVote` 0 of 20 fail.
+  - Fix: 0 of 20 fail for each test in the first run.
+- `erpc/networks_served_tip_intake_test.go`:
+  - `TestServedTipReorg_StaleAnswerAfterRewindVotesNothing`: the trigger above.
+  - `TestServedTipRace_DuplicateWaitsForItsVote`: holds `voteMu` with a header accepted but not recorded, then takes its duplicate. It fails with the barrier removed (3 of 3 runs) and passes with it.
+- `health/tracker_hash_gap_test.go`:
+  - `TestTrackerHashAge_VoteBeforeNumber` pins the new order. It passes on the original code and on the fix.
+  - `TestTrackerHashAge_SilentNumberRise` checks that a silent node stops being fresh within W, at 0.75 s, 2 s, and 12 s blocks. It passes on the cap and on the fix. It guards the design; it does not catch the cap.
+  - `TestTrackerHashAge_ReorgKeepsSilentStale` fails on the cap and passes with the fix.
+- `TestServedTip_StalledHeadIsBenched/a_staleness_verdict_ends...`: 2,004 runs (2 copies, 334 runs each, `-test.cpu=1,2,4`). 0 fail.
+
+Open:
+
+- A takeover from a number that rises with no vote of the node's own. The fix does not close this route. One honest number raised through shared state, with no vote for that block from any honest node yet, is enough when the leader is more than W ahead. That case needs both honest votes to be older than the leader's first vote for the raised block: the raise moves the lag reference, and both honest ages start from the leader's old vote. `TestServedTipRace_SharedNumberRise` is skipped; remove the skip to run it. In it, honest a and b vote 50001, then a's number rises to 50002 with no vote. The view moves to the rogue's head (50010) and stays there after the honest headers for 50002 arrive, because the lag reference floors on the view. It fails 3 of 3 runs. A shared-state rise that an honest node has already voted over does not take the view.
+- The gate-then-move window described above: a rewind between the gate and the move can leave a vote for a header the counter then refuses.
+- Other paths that raise a number with no vote, which are the same route: `architecture/evm/evm_state_poller.go` around line 1223 (raises the tracker's number after a refused header when the counter already holds it) and around line 1244 (a fetch with no intake), and the counter's value callback around line 238.

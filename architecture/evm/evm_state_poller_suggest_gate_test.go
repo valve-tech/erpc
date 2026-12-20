@@ -248,7 +248,7 @@ func TestSuggestLatestBlock_CordonedNonMajorAdvanceRejectedUntilRecovered(t *tes
 	require.Eventually(t, up.isCordoned, 2*time.Second, 10*time.Millisecond)
 
 	p.SuggestLatestBlock(1000+gateTolerance, time.Now())
-	assert.False(t, p.ObserveHead(1001, time.Now()), "a cordoned source header is not accepted")
+	assert.Nil(t, p.HeadMove(1001, time.Now()), "a cordoned source header is not accepted")
 	p.SuggestFinalizedBlock(950, time.Now())
 	require.Never(t, func() bool {
 		return p.LatestBlock() != 1000 || p.FinalizedBlock() != 900

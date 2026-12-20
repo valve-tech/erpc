@@ -399,11 +399,12 @@ func (p *FakeEvmStatePoller) RewindLatestBlock(blockNumber int64) {
 	}
 }
 
-func (p *FakeEvmStatePoller) ObserveHead(n int64, _ time.Time) bool {
-	if n > p.latestBlockNumber {
-		p.latestBlockNumber = n
+func (p *FakeEvmStatePoller) HeadMove(n int64, _ time.Time) func() {
+	return func() {
+		if n > p.latestBlockNumber {
+			p.latestBlockNumber = n
+		}
 	}
-	return true
 }
 
 func (p *FakeEvmStatePoller) Ask(context.Context, HeadNeed, time.Duration, time.Time, AskReason) HeadAnswer {
