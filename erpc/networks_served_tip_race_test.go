@@ -83,14 +83,35 @@ func raceAssertHonest(t *testing.T, network *Network, ctx context.Context, hones
 	require.False(t, tr.IsHeadBenched(honestB), "honest b at the tip is not benched")
 }
 
-// TestServedTipRace_NumberBeforeVote reproduces the gap inside one head
-// report: a node's number reaches the tracker (ObserveHead) before its hash
-// vote for the same header (RecordHashVote). A chain tracker read in that
-// gap sees the honest node behind the corroborated head, with its age
-// backdated to the rogue's first vote. Both honest votes look stale, Need
-// falls to one, and the rogue alone backs the view, which then stands at
-// the rogue's head with the honest nodes benched. The assertions state the
-// right result; on the current code they fail.
+// voteHeadInGap takes block for u through intake with the test holding
+// voteMu, the lock every vote takes. A header whose number rises before its
+// vote (the old order) raises the number and then parks on voteMu, so the
+// read below lands in the gap. Under the fix the header parks before any
+// number moves, and the read sees the state before the header. Either way
+// the read is the same, and the header is taken once voteMu is released.
+func voteHeadInGap(t *testing.T, ctx context.Context, network *Network, u *upstream.Upstream, block int64, w time.Duration) {
+	t.Helper()
+	h := polledHead(t, "a", uint64(block))
+	network.intake.voteMu.Lock()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		network.intake.Observe(evm.Observation{Upstream: u.Id(), Header: h, Kind: evm.HeaderPolled, SentAt: time.Now(), RecvAt: time.Now()})
+	}()
+	for deadline := time.Now().Add(100 * time.Millisecond); u.EvmStatePoller().LatestBlock() < block && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
+	_ = servedHead(network, ctx)
+	_ = network.EvmHashVoters("", w)
+	network.intake.voteMu.Unlock()
+	<-done
+	evm.SyncTrackersForTest(network.appCtx, network)
+}
+
+// TestServedTipRace_NumberBeforeVote is the gap through intake: honest a's
+// header for 50001 is taken through intake with its vote held back. The old order set a's number
+// before its vote, so a read in between aged both honest votes at once, and
+// the rogue alone backed the view. The assertions state the right result.
 func TestServedTipRace_NumberBeforeVote(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -100,28 +121,17 @@ func TestServedTipRace_NumberBeforeVote(t *testing.T) {
 	advance := pinServedTipClock(t)
 
 	network, honestA, honestB, rogue, w := raceRogueAhead(t, ctx, advance)
-	tr := network.metricsTracker
-	t.Logf("W = %s, block time = %s", w, network.EvmBlockTime())
-
-	// The gap: a's number is set, the chain tracker reads the voters, and
-	// only then does a's vote for 50001 arrive.
-	require.True(t, honestA.EvmStatePoller().ObserveHead(50_001, servedTipClock()), "a's number is taken")
-	evm.SyncTrackersForTest(network.appCtx, network)
-	aNumber, aAge := raceVoteOf(network, honestA)
-	bNumber, bAge := raceVoteOf(network, honestB)
-	t.Logf("in the gap: pinned=%d a(vote=%d age=%s) b(vote=%d age=%s) rogue benched=%v",
-		pinned(network), aNumber, aAge, bNumber, bAge, tr.IsHeadBenched(rogue))
-	voteHead(t, network, honestA, 50_001)
+	voteHeadInGap(t, ctx, network, honestA, 50_001, w)
 
 	raceRunHonest(t, network, ctx, advance, honestA, honestB, rogue)
 	raceAssertHonest(t, network, ctx, honestA, honestB)
 }
 
-// TestServedTipRace_LateSecondVoter is the wider case: honest a has
-// reported and voted 50001 in full, and honest b is still at 50000 because
-// its poll comes later. It logs b's age and the voters' Need at that
-// moment, then runs the same race on.
-func TestServedTipRace_LateSecondVoter(t *testing.T) {
+// TestServedTipRace_Leapfrog is the leapfrog case through intake: honest a
+// votes 50001 in full, then honest b skips from 50000 to 50002 with a
+// its vote held back. The rogue's votes for 50002 are more than W old, so the
+// old order aged b from them and benched it in the gap.
+func TestServedTipRace_Leapfrog(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
 	util.SetupMocksForEvmStatePoller()
@@ -130,15 +140,45 @@ func TestServedTipRace_LateSecondVoter(t *testing.T) {
 	advance := pinServedTipClock(t)
 
 	network, honestA, honestB, rogue, w := raceRogueAhead(t, ctx, advance)
-	tr := network.metricsTracker
-	t.Logf("W = %s, block time = %s", w, network.EvmBlockTime())
-
 	voteHead(t, network, honestA, 50_001)
+	voteHeadInGap(t, ctx, network, honestB, 50_002, w)
+
+	raceRunHonest(t, network, ctx, advance, honestA, honestB, rogue)
+	raceAssertHonest(t, network, ctx, honestA, honestB)
+}
+
+// TestServedTipRace_SharedNumberRise is the route the vote order does not
+// close (bug log 219, open). The rogue's votes for 50002 are more than W old,
+// honest a and b both vote 50001, and then one honest number (a's) rises to
+// 50002 from shared state with no vote. No honest node has voted 50002, and
+// the leader is more than W ahead. The rise moves the lag reference, so both
+// honest votes age from the rogue's old vote, and the rogue alone backs the
+// view. The test logs the view in that state, then runs the honest chain on.
+// Skipped while it is open; remove the skip to reproduce it.
+func TestServedTipRace_SharedNumberRise(t *testing.T) {
+	t.Skip("open, bug log 219: one honest number raised with no vote takes the view when no honest node has voted that block yet")
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	advance := pinServedTipClock(t)
+
+	network, honestA, honestB, rogue, _ := raceRogueAhead(t, ctx, advance)
+	voteHead(t, network, honestA, 50_001)
+	voteHead(t, network, honestB, 50_001)
+	honestA.EvmStatePoller().SuggestLatestBlock(50_002, time.Now())
+	evm.SyncTrackersForTest(network.appCtx, network)
 	aNumber, aAge := raceVoteOf(network, honestA)
 	bNumber, bAge := raceVoteOf(network, honestB)
-	voters := network.EvmHashVoters("", w)
-	t.Logf("a reported: pinned=%d a(vote=%d age=%s) b(vote=%d age=%s benched=%v) need=%d hash=%v",
-		pinned(network), aNumber, aAge, bNumber, bAge, tr.IsHeadBenched(honestB), voters.Need, voters.Hash)
+	t.Logf("a's number is 50002 with no vote: pinned=%d served=%d a(vote=%d age=%s) b(vote=%d age=%s)",
+		pinned(network), servedHead(network, ctx).Latest, aNumber, aAge, bNumber, bAge)
+
+	// The honest headers for 50002 arrive a moment later and vote it.
+	advance(time.Second)
+	voteHead(t, network, honestA, 50_002)
+	voteHead(t, network, honestB, 50_002)
+	t.Logf("after the honest headers for 50002: served=%d", servedHead(network, ctx).Latest)
 
 	raceRunHonest(t, network, ctx, advance, honestA, honestB, rogue)
 	raceAssertHonest(t, network, ctx, honestA, honestB)

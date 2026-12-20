@@ -125,10 +125,6 @@ type NetworkMetadata struct {
 	hashExpired     bool
 	hashBehindSince time.Time
 	hashVotedAt     time.Time
-	// numberRoseAt is when this upstream's number last rose (upstream entries
-	// only; guarded by the network entry's headMu). A hash age never starts
-	// before it while the number stands at the lag reference.
-	numberRoseAt time.Time
 	// ageGauges are this upstream's report-age gauges, number then hash,
 	// bound to ageLabel, its network label; guarded by the network entry's
 	// headMu.
@@ -2457,12 +2453,6 @@ func (m *NetworkMetadata) ageHashVote(ref int64, fv []firstVote, now time.Time) 
 	if at := firstVoteAbove(fv, vote, ref); !at.IsZero() && at.Before(now) {
 		m.hashBehindSince = at
 	}
-	// The node already reported ref by number, and its vote for that header
-	// is the next message (the gap in setLatestBlockNumber and RecordHashVote):
-	// its age starts when it reported, not at another node's earlier vote.
-	if m.evmLatestBlockNumber.Load() >= ref && m.numberRoseAt.After(m.hashBehindSince) {
-		m.hashBehindSince = m.numberRoseAt
-	}
 	return true
 }
 
@@ -2573,7 +2563,6 @@ func (t *Tracker) setLatestBlockNumber(upstream common.Upstream, blockNumber int
 	if blockNumber > oldUpsVal {
 		upsMeta.evmLatestBlockNumber.Store(blockNumber)
 		upsMeta.evmLatestBlockTimestamp.Store(blockTimestamp)
-		upsMeta.numberRoseAt = t.now()
 		g := t.getLatestBlockGauge(t.projectId, vendor, netLabel, id)
 		g.Set(float64(blockNumber))
 		headChanged = true

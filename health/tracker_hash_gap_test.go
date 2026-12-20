@@ -10,69 +10,145 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestTrackerHashAge_NumberBeforeVote is the gap inside one head report: a
-// node's number reaches the tracker (SetLatestBlockNumber) before its hash
-// vote for the same header (RecordHashVote). Its age must not start from
-// the rogue's earlier vote for that header, which would make a node that
-// is current look stale the moment it reports. The rogue votes one block
-// more than W before the honest node's report, on a chain of blockTime
-// blocks; W is the window the tracker measured.
-func TestTrackerHashAge_NumberBeforeVote(t *testing.T) {
-	for _, blockTime := range []time.Duration{750 * time.Millisecond, 2 * time.Second} {
+// hashGapBlockTimes are the block times the hash age tests run at.
+var hashGapBlockTimes = []time.Duration{750 * time.Millisecond, 2 * time.Second, 12 * time.Second}
+
+// hashGapChain drives a tracker on one chain under a pinned clock. Block n
+// carries the header timestamp of its place on the chain's pace.
+type hashGapChain struct {
+	tracker   *Tracker
+	clock     time.Time
+	blockTime time.Duration
+}
+
+func newHashGapChain(blockTime time.Duration) *hashGapChain {
+	tracker := NewTracker(&log.Logger, "test-project", 5*time.Minute)
+	tracker.Bootstrap(context.Background())
+	c := &hashGapChain{tracker: tracker, clock: time.Unix(1_700_000_000, 0), blockTime: blockTime}
+	tracker.SetClockForTest(func() time.Time { return c.clock })
+	return c
+}
+
+func (c *hashGapChain) ts(n int64) int64 {
+	return 1_700_000_000 + int64(time.Duration(n)*c.blockTime/time.Second)
+}
+
+// report takes a poll of u at block n in intake's order: the vote, then the
+// number of the same header.
+func (c *hashGapChain) report(u common.Upstream, n int64) {
+	c.tracker.RecordHashVote(u, n, false)
+	c.tracker.SetLatestBlockNumber(u, n, c.ts(n))
+}
+
+// raise moves u's number to n with no vote: a client's answer or shared state.
+func (c *hashGapChain) raise(u common.Upstream, n int64) {
+	c.tracker.SetLatestBlockNumber(u, n, c.ts(n))
+}
+
+// warm has every node in all report each of blocks 1 through n.
+func (c *hashGapChain) warm(all []common.Upstream, n int64) {
+	for b := int64(1); b <= n; b++ {
+		c.clock = c.clock.Add(c.blockTime)
+		for _, u := range all {
+			c.report(u, b)
+		}
+	}
+}
+
+// age is u's hash age now, failing the test when it has none.
+func (c *hashGapChain) age(t *testing.T, u common.Upstream) time.Duration {
+	t.Helper()
+	v, ok := c.tracker.HashVote(u)
+	require.True(t, ok, "%s has a hash age", u.Id())
+	return v.Age
+}
+
+// TestTrackerHashAge_VoteBeforeNumber pins the order intake now takes: a
+// node's vote for a header reaches the tracker before its number. A node
+// that votes a block above the lag reference is not behind it, so its age
+// stays zero at the read between the two calls and after the second.
+func TestTrackerHashAge_VoteBeforeNumber(t *testing.T) {
+	for _, blockTime := range hashGapBlockTimes {
 		t.Run(blockTime.String()+" blocks", func(t *testing.T) {
-			tracker := NewTracker(&log.Logger, "test-project", 5*time.Minute)
-			tracker.Bootstrap(context.Background())
-			clock := time.Unix(1_700_000_000, 0)
-			tracker.SetClockForTest(func() time.Time { return clock })
-			live := common.NewFakeUpstream("live")
-			trailing := common.NewFakeUpstream("trailing")
-			rogue := common.NewFakeUpstream("rogue")
-			all := []common.Upstream{live, trailing, rogue}
-			// ts is the header timestamp of block n on the chain's pace; a
-			// poll reports it with its number and vote.
-			ts := func(n int64) int64 { return 1_700_000_000 + int64(time.Duration(n)*blockTime/time.Second) }
-			report := func(u common.Upstream, n int64) {
-				tracker.SetLatestBlockNumber(u, n, ts(n))
-				tracker.RecordHashVote(u, n, false)
-			}
-
-			// Warm-up: every node reports and votes each block, so the network
-			// learns its block time.
+			c := newHashGapChain(blockTime)
+			live, trailing, rogue := common.NewFakeUpstream("live"), common.NewFakeUpstream("trailing"), common.NewFakeUpstream("rogue")
 			const warm = 40
-			for n := int64(1); n <= warm; n++ {
-				clock = clock.Add(blockTime)
-				for _, u := range all {
-					report(u, n)
-				}
-			}
-			measured := tracker.GetNetworkBlockTime(live.NetworkId())
-			require.InDelta(t, float64(blockTime), float64(measured), float64(blockTime)/4, "the measured block time follows the chain's pace")
-			w := FreshnessWindow(measured)
+			c.warm([]common.Upstream{live, trailing, rogue}, warm)
+			w := FreshnessWindow(c.tracker.GetNetworkBlockTime(live.NetworkId()))
 
-			// The rogue votes warm+1 first, more than W before the honest node
-			// reports it; the honest pair still stands at warm.
-			clock = clock.Add(blockTime)
+			// The rogue's votes are more than W old when live reports the next block.
+			c.clock = c.clock.Add(blockTime)
 			for n := int64(warm + 1); n <= warm+10; n++ {
-				report(rogue, n)
+				c.report(rogue, n)
 			}
-			clock = clock.Add(w + time.Second)
+			c.clock = c.clock.Add(w + time.Second)
 
-			// The gap: live's number reaches the tracker, then the chain
-			// tracker reads the ages, then live's vote arrives.
-			tracker.SetLatestBlockNumber(live, warm+1, ts(warm+1))
-			age := mustHashAge(t, tracker, live)
-			require.Less(t, age, w, "a node's age must not start from the rogue's earlier vote for a block the node has just reported by number (W=%s)", w)
-
-			tracker.RecordHashVote(live, warm+1, false)
-			require.Zero(t, mustHashAge(t, tracker, live), "a node at the lag reference has no age")
+			c.tracker.RecordHashVote(live, warm+1, false)
+			require.Zero(t, c.age(t, live), "a vote above the reference has no age (W=%s)", w)
+			c.tracker.SetLatestBlockNumber(live, warm+1, c.ts(warm+1))
+			require.Zero(t, c.age(t, live), "a node that reported its number and vote has no age (W=%s)", w)
 		})
 	}
 }
 
-// mustHashAge is ups's hash age, failing the test when it has none.
-func mustHashAge(t *testing.T, tracker *Tracker, ups common.Upstream) time.Duration {
-	t.Helper()
-	v, ok := tracker.HashVote(ups)
-	require.True(t, ok, "%s has a hash age", ups.Id())
-	return v.Age
+// TestTrackerHashAge_SilentNumberRise: a node stops voting at block warm,
+// but its number keeps rising with the chain (a client's answers). It is
+// behind the reference, so its hash age starts at the first vote above its
+// own, and it stops being fresh within W of that vote. Its number rising
+// must not restart the age.
+func TestTrackerHashAge_SilentNumberRise(t *testing.T) {
+	for _, blockTime := range hashGapBlockTimes {
+		t.Run(blockTime.String()+" blocks", func(t *testing.T) {
+			c := newHashGapChain(blockTime)
+			live, trailing, silent := common.NewFakeUpstream("live"), common.NewFakeUpstream("trailing"), common.NewFakeUpstream("silent")
+			const warm = 40
+			c.warm([]common.Upstream{live, trailing, silent}, warm)
+			w := FreshnessWindow(c.tracker.GetNetworkBlockTime(live.NetworkId()))
+
+			var firstVote time.Time
+			for k := int64(1); k <= 40; k++ {
+				c.clock = c.clock.Add(blockTime)
+				c.report(live, warm+k)
+				c.report(trailing, warm+k)
+				c.raise(silent, warm+k)
+				if firstVote.IsZero() {
+					firstVote = c.clock
+				}
+				if since := c.clock.Sub(firstVote); since > w {
+					require.Greater(t, c.age(t, silent), w, "silent is stale %s after the first vote above it (W=%s)", since, w)
+					return
+				}
+			}
+			t.Fatalf("the window never passed")
+		})
+	}
+}
+
+// TestTrackerHashAge_ReorgKeepsSilentStale: two nodes. The live node keeps
+// voting, the silent one stops at block warm but its number keeps rising. A
+// reorg drops the first votes above a head that still keeps the votes that
+// made the silent node stale. A reorg must not make it fresh again.
+func TestTrackerHashAge_ReorgKeepsSilentStale(t *testing.T) {
+	for _, blockTime := range hashGapBlockTimes {
+		t.Run(blockTime.String()+" blocks", func(t *testing.T) {
+			c := newHashGapChain(blockTime)
+			live, silent := common.NewFakeUpstream("live"), common.NewFakeUpstream("silent")
+			const warm = 40
+			c.warm([]common.Upstream{live, silent}, warm)
+			w := FreshnessWindow(c.tracker.GetNetworkBlockTime(live.NetworkId()))
+
+			// Eight blocks on: the silent node is past W behind its first vote above warm.
+			const steps = 8
+			for k := int64(1); k <= steps; k++ {
+				c.clock = c.clock.Add(blockTime)
+				c.report(live, warm+k)
+				c.raise(silent, warm+k)
+			}
+			require.Greater(t, c.age(t, silent), w, "precondition: silent is stale before the reorg (W=%s)", w)
+
+			// The reorg rewinds to warm+3: votes above it go, the ones at or below stay.
+			c.tracker.RewindFirstVotes(live.NetworkId(), warm+3)
+			require.Greater(t, c.age(t, silent), w, "a reorg must not make a stale node fresh (W=%s)", w)
+		})
+	}
 }

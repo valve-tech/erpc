@@ -68,7 +68,9 @@ func (m *mockEvmStatePollerEnhanced) IsBlockFinalized(blockNumber int64) (bool, 
 func (m *mockEvmStatePollerEnhanced) SuggestFinalizedBlock(blockNumber int64, _ time.Time) {}
 func (m *mockEvmStatePollerEnhanced) SuggestLatestBlock(blockNumber int64, _ time.Time)    {}
 func (m *mockEvmStatePollerEnhanced) RewindLatestBlock(int64)                              {}
-func (m *mockEvmStatePollerEnhanced) ObserveHead(int64, time.Time) bool                    { return false }
+func (m *mockEvmStatePollerEnhanced) HeadMove(int64, time.Time) func()                     { return nil }
+
+func (m *mockEvmStatePollerEnhanced) ObserveHead(int64, time.Time) bool { return false }
 func (m *mockEvmStatePollerEnhanced) Ask(context.Context, common.HeadNeed, time.Duration, time.Time, common.AskReason) common.HeadAnswer {
 	return common.HeadAnswer{}
 }
@@ -657,6 +659,8 @@ func (m *mockEvmStatePollerWithCustomBehavior) SuggestFinalizedBlock(blockNumber
 }
 func (m *mockEvmStatePollerWithCustomBehavior) SuggestLatestBlock(blockNumber int64, _ time.Time) {}
 func (m *mockEvmStatePollerWithCustomBehavior) RewindLatestBlock(int64)                           {}
+func (m *mockEvmStatePollerWithCustomBehavior) HeadMove(int64, time.Time) func()                  { return nil }
+
 func (m *mockEvmStatePollerWithCustomBehavior) ObserveHead(int64, time.Time) bool {
 	return false
 }

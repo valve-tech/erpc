@@ -313,11 +313,12 @@ type EvmStatePoller interface {
 	// hash vote holds on the chain tracker's new branch, to the latest
 	// counter when the counter is above it (spec §14 rollback write).
 	RewindLatestBlock(blockNumber int64)
-	// ObserveHead runs a source header's height, parsed once by intake,
-	// through the upstream's part of intake: the chain-identity gate and
-	// the head counter, as SuggestLatestBlock does. accepted: the counter
-	// holds that height now.
-	ObserveHead(number int64, at time.Time) (accepted bool)
+	// HeadMove is the upstream's part of intake for a source header's
+	// height number, evidence taken at at: the chain-identity gate and the
+	// head counter's own rule. nil when the upstream refuses the header, so
+	// it takes no hash vote; otherwise the move that takes the counter there,
+	// run after the header's vote so the vote is never behind its number.
+	HeadMove(number int64, at time.Time) func()
 	// Ask is the upstream's head Ask (spec §6.8): single-flight, its
 	// outcome to every waiter; it waits for the answer or ctx's end. pace
 	// is the oldest evidence the caller accepts, never below the cadence

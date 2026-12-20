@@ -29,6 +29,9 @@ type CounterInt64SharedVariable interface {
 	UpdateIfStale(ctx context.Context, staleness time.Duration, getNewValue func(ctx context.Context) (int64, error)) int64
 	// TryUpdate reports newValue, its evidence taken at at (ReportAt).
 	TryUpdate(ctx context.Context, newValue int64, at time.Time) int64
+	// RefusesRise reports whether TryUpdate would ignore a rise to newValue
+	// with evidence taken at at (see refusesRise).
+	RefusesRise(newValue int64, at time.Time) bool
 	OnValue(callback func(int64))
 	OnLargeRollback(callback func(currentVal, newVal int64))
 	// Rewind lowers a head counter to newValue, a hash-proven height (spec
@@ -175,6 +178,14 @@ func (s *counterState) stampedBeforeDrop(ts int64) bool { return s != nil && ts 
 // takenBeforeDrop: local evidence taken at at predates the drop.
 func (s *counterState) takenBeforeDrop(at time.Time) bool {
 	return s != nil && at.UnixMilli() < s.dropAt
+}
+
+// refusesRise is the counter's rule for a local rise to newVal with evidence
+// taken at at: a rise whose evidence predates the last large drop or rewind
+// is ignored. processNewValue applies it, and RefusesRise asks it, so the
+// gate and the counter cannot disagree.
+func (s *counterState) refusesRise(newVal int64, at time.Time) bool {
+	return newVal > s.value() && s.takenBeforeDrop(at)
 }
 
 // admits reports whether a large drop to v applies now. A real deep reorg
@@ -490,7 +501,7 @@ func (c *counterInt64) processNewValue(source string, newVal int64, at time.Time
 		}
 
 		if newVal > currentValue {
-			if cur.takenBeforeDrop(at) {
+			if cur.refusesRise(newVal, at) {
 				c.registry.logger.Trace().
 					Str("source", source).
 					Int64("currentValue", currentValue).
@@ -597,6 +608,12 @@ func (c *counterInt64) triggerValueCallback(val int64) {
 			cb(val)
 		}
 	}
+}
+
+// RefusesRise reports whether a local rise to newValue with evidence taken at
+// at is ignored now (refusesRise).
+func (c *counterInt64) RefusesRise(newValue int64, at time.Time) bool {
+	return c.state.Load().refusesRise(newValue, at)
 }
 
 func (c *counterInt64) TryUpdate(ctx context.Context, newValue int64, at time.Time) int64 {

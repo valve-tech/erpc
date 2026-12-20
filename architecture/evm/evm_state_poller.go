@@ -1436,27 +1436,34 @@ func (e *EvmStatePoller) RewindLatestBlock(blockNumber int64) {
 	}
 }
 
-// ObserveHead is the per-upstream part of intake for a source header's
-// height n, its evidence taken at at. A major jump waits for its
-// chain-identity check, so a header that passes it votes now: the
-// background check of SuggestLatestBlock moves only the counter, and the
-// header it held back would never vote. accepted: the counter holds n
-// now.
-func (e *EvmStatePoller) ObserveHead(n int64, at time.Time) (accepted bool) {
-	if n < 0 {
-		return false
+// HeadMove is the per-upstream part of intake for a source header's height
+// n, its evidence taken at at: the gate, and the move that takes the counter
+// to n. It returns nil when the poller refuses n, so the caller takes no
+// hash vote for it. The move runs once the caller has taken n's vote, so no
+// read sees the number ahead of the vote (bug log 219). A rise the counter
+// would ignore (refusesRise) is refused here, by the counter's own rule. A
+// major jump's chain-identity check runs here too.
+func (e *EvmStatePoller) HeadMove(n int64, at time.Time) func() {
+	if n < 0 || e.latestBlockShared.RefusesRise(n, at) {
+		return nil
 	}
-	if current := e.latestBlockShared.GetValue(); current > 0 && n-current > e.majorHeadMoveThreshold() {
+	current := e.latestBlockShared.GetValue()
+	if current > 0 && n-current > e.majorHeadMoveThreshold() {
 		ctx, cancel := context.WithTimeout(e.appCtx, chainIdCheckTimeout)
 		defer cancel()
 		if !e.verifyChainIdOnMajorHeadMove(ctx, "latest", current, n) {
-			return false
+			return nil
 		}
-		e.latestBlockShared.TryUpdate(e.appCtx, n, at)
-	} else {
-		e.SuggestLatestBlock(n, at)
+		return func() { e.latestBlockShared.TryUpdate(e.appCtx, n, at) }
 	}
-	return e.LatestBlock() >= n
+	// A cordoned poller drops the move; it still holds n when it already does.
+	if e.ChainIdCordoned() {
+		if n <= e.LatestBlock() {
+			return func() {}
+		}
+		return nil
+	}
+	return func() { e.SuggestLatestBlock(n, at) }
 }
 
 // pollSource is where a poller's latest headers go.
