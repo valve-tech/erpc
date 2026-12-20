@@ -623,13 +623,13 @@ func TestNetworkQuery_Shim(t *testing.T) {
 		// Each block is delivered by one upstream and each null is a physical
 		// attempt, so the credits follow what each upstream served. Which
 		// upstream serves 0x64 and 0x65 depends on the route order, so the
-		// split does too. The billable total is not asserted here: it is 4 when
-		// the pin to rpc2 is set before 0x66 is sent and 3 when it is not;
-		// TestNetworkQuery_ShimReaskAfterNull covers both.
+		// split does too. Each block bills one unit whatever the route order:
+		// the null for 0x66 and its re-ask bill together as one.
 		const blocksDelivered = 3
 		h := (&HttpServer{serverCfg: &common.ServerConfig{CostHeaders: util.BoolPtr(true)}}).costHeaders(ctx, []interface{}{resp})
 		assert.Equal(t, "1", h.Get("X-ERPC-Calls"))
 		assert.Equal(t, "eth_queryBlocks", h.Get("X-ERPC-Methods"))
+		assert.Equal(t, "3", h.Get("X-ERPC-Billable"))
 		assert.Equal(t, fmt.Sprintf("unknown-rpc1.localhost:eth_getBlockByNumber=%d;unknown-rpc2.localhost:eth_getBlockByNumber=%d", blocksDelivered-delivered, delivered+nulls), h.Get("X-ERPC-Credits"))
 		assert.Equal(t, fmt.Sprintf("%d", blocksDelivered+nulls), h.Get("X-ERPC-Credits-Total"))
 		assert.Empty(t, req.ExecState().UpstreamAttemptLog())
@@ -671,9 +671,10 @@ func registerLaggingRpc2() *laggingRpc2Counts {
 
 // TestNetworkQuery_ShimReaskAfterNull pins the shim's 0x66 sub-request two
 // ways, so the billable count is exact for each: pinned to rpc2, the null is
-// re-asked to rpc1 (2 billable); unpinned, the network sweeps 0x66 to rpc1
-// inside one sub-request (1 billable). Each case uses a fresh network so the
-// health of earlier routing cannot change which upstream is asked first.
+// re-asked to rpc1 and the null and its re-ask bill together (1 billable);
+// unpinned, the network sweeps 0x66 to rpc1 inside one sub-request (1
+// billable). Each case uses a fresh network so the health of earlier routing
+// cannot change which upstream is asked first. Credits follow every attempt.
 func TestNetworkQuery_ShimReaskAfterNull(t *testing.T) {
 	util.ResetGock()
 	t.Cleanup(util.ResetGock)
@@ -689,7 +690,7 @@ func TestNetworkQuery_ShimReaskAfterNull(t *testing.T) {
 		pin      string
 		billable int
 	}{
-		{name: "pinned to rpc2: the null is re-asked", pin: "rpc2", billable: 2},
+		{name: "pinned to rpc2: the null is re-asked", pin: "rpc2", billable: 1},
 		{name: "unpinned: the network sweeps inside one sub-request", pin: "", billable: 1},
 	}
 	for _, tc := range cases {
@@ -713,6 +714,45 @@ func TestNetworkQuery_ShimReaskAfterNull(t *testing.T) {
 			}, parent.ExecState().SubrequestCredits())
 		})
 	}
+}
+
+// TestNetworkQuery_ShimReaskAllNull covers a 0x66 that every upstream answers
+// null. The null and its re-ask still bill one unit, as a single null answer
+// does, and the credits still count both attempts. The result is the null.
+func TestNetworkQuery_ShimReaskAllNull(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+	// Registered before mockQueryChain, so these nulls win over its rpc1 block.
+	ref := `"0x66"`
+	for _, host := range []string{"http://rpc1.localhost", "http://rpc2.localhost"} {
+		gock.New(host).Post("").Persist().
+			Filter(func(r *http.Request) bool {
+				body := util.SafeReadBody(r)
+				return strings.Contains(body, "eth_getBlockByNumber") && strings.Contains(body, ref)
+			}).
+			Reply(200).JSON(qtReply(nil))
+	}
+	mockQueryChain(time.Second)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ntw := setupQueryTestNetwork(t, ctx, &common.EvmQueryShimConfig{Enabled: util.BoolPtr(true)}, nil, "rpc2", "rpc1")
+	parent := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_queryBlocks","params":[]}`))
+	qe := NewEvmQueryExecutor(ntw, &log.Logger)
+	qe.parent = parent
+	pg := &shimPageState{pinned: "rpc2"}
+
+	result, err := qe.forwardSubrequest(ctx, pg, "eth_getBlockByNumber", []interface{}{hexQuantity(0x66), false})
+	require.NoError(t, err)
+	assert.True(t, isJSONNull(result), "every upstream answered null, so the null stands")
+
+	assert.Equal(t, 1, parent.ExecState().SubrequestBillable(), "the null and its re-ask bill one unit")
+	assert.Equal(t, map[string]int64{
+		"unknown-rpc1.localhost:eth_getBlockByNumber": 1,
+		"unknown-rpc2.localhost:eth_getBlockByNumber": 1,
+	}, parent.ExecState().SubrequestCredits())
 }
 
 func TestNetworkQuery_ShimLimits(t *testing.T) {

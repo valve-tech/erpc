@@ -8215,7 +8215,7 @@ Race (`-race`) on `architecture/svm` and `consensus`: passes.
 
 ## 214. The Shim lagging-upstream subtest fails on its credit and billing counts when the upstreams route in the other order
 
-**Status: FIXED** in the test. It was a test bug, not a product bug. The billing rule is documented and the product is unchanged. Upstream `main` has the same code and the same test; the test fix applies there too. Not reported upstream.
+**Status: FIXED** in the test and in the query shim. The test fix came first. Then the owner decided the re-ask rule (see "Owner decision" below), and the shim changed. Upstream `main` has the same code and the same test; the fixes apply there too. Not reported upstream.
 
 Subtest: `TestNetworkQuery_Shim/a_lagging_upstream's_null_never_hides_an_available_block` (`erpc/networks_query_test.go`). Unit cases: `TestNetworkQuery_ShimReaskAfterNull`.
 
@@ -8226,16 +8226,25 @@ Cause, found by logging every sub-request and every upstream attempt (temporary 
   - No pin when 0x66 is sent: `Network.Forward` sweeps 0x66 from rpc2 to rpc1 inside one sub-request. That is 1 billable sub-request for 0x66, so the call bills 3.
 - The credit split also follows the route order: rpc2 delivers the blocks it answers first, and rpc1 delivers the rest.
 
-The documented contract (`docs/pages/operation/directives.mdx`, the cost headers table; `docs/pages/reference/evm/method-handlers.mdx`, "Billing.") says that an empty-but-valid response bills, and that a query call counts each sub-request, a retry or re-ask included. So a re-ask after a null bills, and 4 is correct when the re-ask happens. The subtest wrongly assumed one route order and asserted a count that depends on the order.
+The documented contract at that time (`docs/pages/operation/directives.mdx`, the cost headers table; `docs/pages/reference/evm/method-handlers.mdx`, "Billing.") said that an empty-but-valid response bills, and that a query call counts each sub-request, a retry or re-ask included. Under that contract a re-ask after a null bills, and 4 was correct. The subtest wrongly assumed one route order and asserted a count that depends on the order. The owner later changed the rule (see above), and the count is 3 in every route order.
 
 Fix (test only):
 
-- `TestNetworkQuery_ShimReaskAfterNull` pins the 0x66 sub-request directly. Pinned to rpc2, the null is re-asked: 2 billable, and credits rpc1 1 and rpc2 1. Unpinned, the network sweeps inside one sub-request: 1 billable, and credits rpc1 1 and rpc2 1. Each case uses a fresh network.
-- The subtest keeps the blocks, the cursor, and the exact credit split (blocks delivered by each upstream, plus rpc2's nulls). It no longer asserts the billable total.
+- `TestNetworkQuery_ShimReaskAfterNull` pins the 0x66 sub-request directly. Pinned to rpc2, the null is re-asked: 1 billable (the pair), and credits rpc1 1 and rpc2 1. Unpinned, the network sweeps inside one sub-request: 1 billable, and credits rpc1 1 and rpc2 1. Each case uses a fresh network.
+- The subtest keeps the blocks, the cursor, and the exact credit split (blocks delivered by each upstream, plus rpc2's nulls). It asserts `X-ERPC-Billable` is 3 again, one unit per block, whatever the route order.
 
-No product code changed. `isBillableResult` is as it was at `20882386`.
+Owner decision (2026-12-19): a re-ask after a null is free. "Whoever supplied the content is paid, once per block." So the null and its re-ask in the query shim bill one unit together. Their credits do not change: the vendor charges for every attempt, nulls included.
 
-Open owner decision: whether a re-ask after a null should bill. Today it does, and only in the query shim (the shim re-asks a pinned upstream's null through `forwardSubrequest`). Any change there must be scoped to the shim. It must not change `isBillableResult`, because that function is shared by every client call, and a null from a client call would then stop billing. Vendors also charge for null answers, so the credit side is separate from the billable side.
+Change (query shim only, `erpc/query_shim.go`, `forwardSubrequest` and `forwardOnce`):
+
+- A re-ask after a null is sent with `nullAlreadyBilled` set to whether the null billed. The re-ask then does not bill when the null did. Credits are recorded for both attempts, as before.
+- If every upstream answers null, the sub-request bills what a single null answer bills.
+- A pinned attempt that fails and is sent again unpinned is unchanged: it bills only what its own answer bills.
+- `isBillableResult` and `isBillableItem` are unchanged. A null answer to a normal client call still bills as it did.
+
+Tests: `TestNetworkQuery_ShimReaskAfterNull` (pinned case now 1 billable, credits unchanged), the new `TestNetworkQuery_ShimReaskAllNull` (every upstream answers null: 1 billable, both credits counted).
+
+Docs updated: `docs/pages/operation/directives.mdx` (the `X-ERPC-Billable` row) and `docs/pages/reference/evm/method-handlers.mdx` ("Billing.").
 
 Rates, `-test.count 200 -test.cpu 1,2,4`, one process:
 

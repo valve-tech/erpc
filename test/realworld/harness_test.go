@@ -465,6 +465,7 @@ func (p *pod) start() error {
 		p.mu.Unlock()
 		return err
 	}
+	watchGroup(cmd.Process.Pid)
 	exited := make(chan struct{})
 	p.cmd, p.exited = cmd, exited
 	p.mu.Unlock()
@@ -473,6 +474,7 @@ func (p *pod) start() error {
 	p.h.mu.Unlock()
 	go func() {
 		_ = cmd.Wait()
+		unwatchGroup(cmd.Process.Pid)
 		p.mu.Lock()
 		p.cpu += cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()
 		p.mu.Unlock()
@@ -857,9 +859,11 @@ func (r *redisServer) launch() error {
 		_ = log.Close()
 		return err
 	}
+	watchGroup(cmd.Process.Pid)
 	exited := make(chan struct{})
 	go func() {
 		_ = cmd.Wait()
+		unwatchGroup(cmd.Process.Pid)
 		_ = log.Close()
 		close(exited)
 	}()
