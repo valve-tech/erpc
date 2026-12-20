@@ -45,7 +45,9 @@ test:
     # Every package except erpc. erpc runs in test-erpc below.
     # TestEvaluate_ReusesVMBetweenCalls, TestResolvePolicy_TimeoutFailsClosed:
     # quarantined, bug log entry 202.
-    - go test -p 2 -count 1 -parallel 2 -timeout 30m -skip "$CONTAINER_TESTS|^(TestEvaluate_ReusesVMBetweenCalls|TestResolvePolicy_TimeoutFailsClosed)$" $(go list ./... | grep -v '^github.com/erpc/erpc/erpc$')
+    # test/realworld is left out: it needs over an hour and the full git
+    # history (it builds an older eRPC). Run it with make test-realworld.
+    - go test -p 2 -count 1 -parallel 2 -timeout 30m -skip "$CONTAINER_TESTS|^(TestEvaluate_ReusesVMBetweenCalls|TestResolvePolicy_TimeoutFailsClosed)$" $(go list ./... | grep -vE '^github.com/erpc/erpc/(erpc|test/realworld)$')
     # The two *Initialization tests in the skip list also hold a subtest
     # that needs no container. -skip cannot drop one subtest without its
     # siblings, so run those siblings here.
