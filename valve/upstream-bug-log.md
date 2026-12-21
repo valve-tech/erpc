@@ -8424,3 +8424,27 @@ Open:
 - A takeover from a number that rises with no vote of the node's own. The fix does not close this route. One honest number raised through shared state, with no vote for that block from any honest node yet, is enough when the leader is more than W ahead. That case needs both honest votes to be older than the leader's first vote for the raised block: the raise moves the lag reference, and both honest ages start from the leader's old vote. `TestServedTipRace_SharedNumberRise` is skipped; remove the skip to run it. In it, honest a and b vote 50001, then a's number rises to 50002 with no vote. The view moves to the rogue's head (50010) and stays there after the honest headers for 50002 arrive, because the lag reference floors on the view. It fails 3 of 3 runs. A shared-state rise that an honest node has already voted over does not take the view.
 - The gate-then-move window described above: a rewind between the gate and the move can leave a vote for a header the counter then refuses.
 - Other paths that raise a number with no vote, which are the same route: `architecture/evm/evm_state_poller.go` around line 1223 (raises the tracker's number after a refused header when the counter already holds it) and around line 1244 (a fetch with no intake), and the counter's value callback around line 238.
+
+## 220. A leg's second null for a future block ends the request while the upstream that reports the block is still answering
+
+**Status:** open
+
+Found through the flake of `TestForward_BandBlock_MissAsksHoldersThenOneRetry` (upstream #1692), with each pick and verdict logged. 3 of 3,150 runs showed it, with 45 copies of the test at once on 8 processors.
+
+The client gets `null` for `eth_getBlockByNumber` of a block that a routed upstream reports. It needs all of these:
+
+- The request's head snapshot has a ceiling below the block, and the upstream's own counter is already at it. In the three runs the ceiling was 94, 82, and 94, `Latest` was 100, and the holder's counter was 101. The rule is then `HeadFuture`, not `HeadBand`.
+- The first attempt goes to the holder, which routing orders by its live counter, and the hedge fires before the holder answers.
+- The hedge's leg gets two nulls from upstreams below the block.
+
+Mechanism: in `HeadBand`, `bandHolders` (`erpc/networks.go`) keeps the leg's null from being final while the holder is in flight. `HeadFuture` takes the `verdict == MissRetry` branch instead: one retry, then `MissFinal`, which marks the request answered. `keep` (`erpc/network_executor.go`, `runHedge`) then ends the race on the null and cancels the holder.
+
+The snapshot in the three runs came from a network that had just started. Whether a running network reaches the same state is not measured. The block is above `Latest` in every case, so eRPC had not announced it.
+
+Not a defect, but the same symptom in the same test: a holder that takes longer than `aboveLatestBound` (the larger of 200 ms and twice its median) is cut, and the client gets `null`. That is the rule's own trade-off (spec 6.4 band). A 230 ms holder with no latency history gave `null` in 10 of 10 runs.
+
+A third path to the same `null`, also by design: a consensus round ends `maxWaitOnEmpty` after its first answer, 50 ms until it has latency history. With `preferNonEmpty` on and a holder 60 ms slower than the rest, the round gave `null` in 8 of 8 runs.
+
+Production reach, from metrics on 2026-12-20: no consensus round in 14 days, and no hedged `eth_getBlockByNumber`. Control queries returned data.
+
+The test had six timing faults, fixed: upstreams that answered in no time, a holder 50 ms from its bound, two head reads before the heads settled, a hedge counted as a retry, and a round left on the cold 50 ms wait.

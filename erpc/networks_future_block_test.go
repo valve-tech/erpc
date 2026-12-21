@@ -663,6 +663,10 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 					return true
 				}).
 				Reply(200).
+				// As a real round trip: every slot picks its upstream before
+				// the first answer. An instant miss frees its upstream, and a
+				// slot that starts later takes it again instead of cs4 (#1692).
+				Delay(80 * time.Millisecond).
 				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + result + `}`))
 		})
 	}
@@ -705,7 +709,7 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 				JSON([]byte(`{"jsonrpc":"2.0","id":1,` + answer + `}`))
 		})
 	}
-	network, _ := setupServedTipNetwork(t, ctx, []servedTipFixture{
+	network, bhUps := setupServedTipNetwork(t, ctx, []servedTipFixture{
 		{id: "bh1", chainID: 123, latestBlock: 100},
 		{id: "bh2", chainID: 123, latestBlock: 100},
 		{id: "bh3", chainID: 123, latestBlock: 100},
@@ -721,7 +725,12 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	var below, holder atomic.Int64
 	// bh1 answers at once, so the first hedge takes the miss; its retry
 	// lands on bh2 or bh3 and runs past the second hedge's start, and bh4
-	// answers long after both.
+	// answers long after both. bh4's usual answer is slow, so a loaded
+	// machine does not push it past aboveLatestBound, where the read is cut
+	// and a miss (#1692).
+	for range 200 {
+		network.metricsTracker.RecordUpstreamDuration(bhUps[3], headFamilyMethod, time.Second, true, "none", common.DataFinalityStateUnknown, "n/a")
+	}
 	for i, id := range []string{"bh1", "bh2", "bh3"} {
 		gockWhole("http://"+id+".localhost", func(req *gock.Request) {
 			req.Post("").
@@ -757,11 +766,14 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 				return true
 			}).
 			Reply(200).
-			// Slow, within aboveLatestFloor: a holder that answers.
-			Delay(150 * time.Millisecond).
+			// Slow, within aboveLatestBound: a holder that answers.
+			Delay(400 * time.Millisecond).
 			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + futureBlockSentinel + `}`))
 	})
 
+	// Until bh4's report is in the ceiling, 0x65 is a future block: a leg's
+	// second null then answers at once, with bh4 still in flight.
+	require.Eventually(t, func() bool { return servedHead(network, ctx).Ceiling == 101 }, 5*time.Second, 5*time.Millisecond)
 	resp := forwardGetBlockByNumber(t, ctx, network, "0x65")
 	jrr, err := resp.JsonRpcResponse(ctx)
 	require.NoError(t, err)
@@ -788,6 +800,10 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 				JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":"0x"}`))
 		})
 	}
+	// No hedge: a late answer would add a call that is no retry.
+	ex, err = NewNetworkExecutor(&common.FailsafeConfig{MatchMethod: "*"}, network.logger, nil, nil)
+	require.NoError(t, err)
+	network.failsafeExecutors = []*networkExecutor{ex}
 	callReq := common.NewNormalizedRequest([]byte(`{"jsonrpc":"2.0","id":1,"method":"eth_call","params":[{"to":"0xcA11bde05977b3631167028862bE2a173976CA11","data":"0x42cbb15c"},"0x65"]}`))
 	resp, err = network.Forward(ctx, callReq)
 	require.NoError(t, err)
@@ -809,13 +825,16 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 		DisputeBehavior:         common.ConsensusDisputeBehaviorAcceptMostCommonValidResult,
 		LowParticipantsBehavior: common.ConsensusLowParticipantsBehaviorAcceptMostCommonValidResult,
 	}
+	// The default ends a cold round 50ms after its first null, so a loaded
+	// machine cuts off the retry.
+	consCfg.MaxWaitOnEmpty = common.NewStaticDuration(2 * time.Second)
 	require.NoError(t, consCfg.SetDefaults())
 	cons, err := consensus.NewConsensus(consCfg, slots.logger, "test")
 	require.NoError(t, err)
 	ex, err = NewNetworkExecutor(&common.FailsafeConfig{MatchMethod: "*", Consensus: consCfg}, slots.logger, cons, nil)
 	require.NoError(t, err)
 	slots.failsafeExecutors = []*networkExecutor{ex}
-	require.Equal(t, int64(100), servedHead(slots, ctx).Latest)
+	require.Eventually(t, func() bool { h := servedHead(slots, ctx); return h.Latest == 100 && h.Ceiling == 101 }, 5*time.Second, 5*time.Millisecond)
 
 	csSlow.Store(true)
 	start := time.Now()
@@ -827,7 +846,7 @@ func TestForward_BandBlock_MissAsksHoldersThenOneRetry(t *testing.T) {
 	assert.Equal(t, int64(1), csHolder.Load(), "cs4, the one upstream no slot asked, asked once")
 	assert.Equal(t, int64(2), csBelow.Load(), "cs2 and cs3 asked once each, by their own slots: no retry below the block")
 	assert.Positive(t, csReported.Load(), "cs1, whose report reaches the block, is asked")
-	assert.Less(t, took, 500*time.Millisecond, "the block comes at once, not after the slow poller's W/2")
+	assert.Less(t, took, time.Second, "the block comes at once, not after the slow poller's W/2")
 	csSlow.Store(false)
 
 	csHead.Store(101)
