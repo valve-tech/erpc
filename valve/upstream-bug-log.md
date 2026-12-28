@@ -8427,7 +8427,7 @@ Open:
 
 ## 220. A leg's second null for a future block ends the request while the upstream that reports the block is still answering
 
-**Status:** open
+**Status: FIXED in the fork.**
 
 Found through the flake of `TestForward_BandBlock_MissAsksHoldersThenOneRetry` (upstream #1692), with each pick and verdict logged. 3 of 3,150 runs showed it, with 45 copies of the test at once on 8 processors.
 
@@ -8448,3 +8448,42 @@ A third path to the same `null`, also by design: a consensus round ends `maxWait
 Production reach, from metrics on 2026-12-20: no consensus round in 14 days, and no hedged `eth_getBlockByNumber`. Control queries returned data.
 
 The test had six timing faults, fixed: upstreams that answered in no time, a holder 50 ms from its bound, two head reads before the heads settled, a hedge counted as a retry, and a round left on the cold 50 ms wait.
+
+**The fix** has two parts. Both are in `erpc/networks.go` and `common/network.go`.
+
+1. The holder check (`bandHolders`) ran only for the `HeadBand` rule. The verdict case now covers `HeadFuture` too, so a leg's final null asks each upstream whose evidence reaches the block that the leg has not asked yet.
+2. `HeadRefusal.Miss` spent the request on a leg's second miss, before the holder check ran. A holder turned into a retry then still found the request spent, and `keep` ended the race on the null. `Miss` now only records the miss. The final-answer path spends the request: the `MissFinal` case calls `Refuse()`, and the `eth_getLogs` path does the same when its miss is final, so that path behaves as before.
+
+When a holder in flight in another leg is reserved, the leg's pick of it fails, and the leg returns its null unspent. `keep` ends a race only on a spent answer, so the race waits for the holder. With no holder left to ask, the null is spent at once, as before.
+
+**Evidence.** Two deterministic tests: `TestForward_FutureBlock_NullLegWaitsForHolderInFlight` (the first miss) and `TestForward_BlockAboveLatest_SecondNullWaitsForHolderInFlight` (the second miss, one subtest per rule, `band` and `future`). Each builds its snapshot directly (`Reach` set, so production's path runs), asserts the rule, asserts the holder answers, and asserts the holder is asked once.
+
+Runs of 30 each at `-test.cpu 1,2,4`, except where noted:
+
+```
+                               first miss  second miss  second miss
+                                           band         future
+base (92d70ec8)                  fail        fail         fail
+staged fix 1 (rule union only)   pass        fail         fail
+revert part 1 (rule union)       fail        pass         fail
+revert part 2 (Miss commits)     pass        fail         fail
+both parts (fixed)               pass        pass         pass
+```
+
+The fixed code passed 60 of 60 runs of each new test at `-test.cpu 1,2,4`, and 15 runs of each in three copies run in parallel. The 22 tests in `erpc/networks_future_block_test.go` pass, as do `-run 'ServedTip|Refusal|BandBlock|FutureBlock|Hedge'` in `erpc` and `-run 'ServedTip|Refusal'` in `architecture/evm`. `TestForward_BandBlock_MissAsksHoldersThenOneRetry` passed 300 of 300 runs at 12 copies in parallel, 25 runs each, `-test.cpu 1`. The original flaky test under 45 copies was not measured again after the fix.
+
+**Rates.** Original flake: 3 of 3,150 runs, before the test waited for the ceiling. Deterministic tests on the base: 30 of 30 fail, and the second-miss test fails in both rules.
+
+**Other behavior changes for `HeadFuture` `eth_getBlockByNumber`.** The band branch now runs for future blocks too. An independent review judged none of these harmful, but they are real changes:
+
+- A first miss with no holder and no untried upstream left now answers null at once through `Refuse()`, so the outer retry round no longer runs. Before, the null was unspent, and a retry round could run.
+- A second miss now continues through untried holders. Extra calls happen only with a stale snapshot or with unknown heads.
+- A final missing-data error becomes the null inside the loop. That skips the post-forward checks in `unservedNull` (`IsPermanentlyMissingData` and `NullRoundOf`, `architecture/evm/eth_getBlockByNumber.go`). The band rule already skips them.
+- In consensus slots, a missing-data vote becomes a null vote. A first miss with every other upstream held by other slots now calls `Refuse()`, which spends the whole request.
+- An upstream with unknown head may hold any block (`mayHold`), so each one is asked once more, capped at `aboveLatestBound`.
+- Worst-case extra latency: the in-flight holder's remaining time, plus each holder not yet asked, at its bound. A holder whose head is above the block has no bound (`erpc/network_head.go` around line 1088), so only the upstream or network timeout applies.
+
+**Other behavior changes from moving the spend out of `Miss`.** `Miss` no longer spends the request; only a `MissFinal` that reaches the verdict switch does, through `Refuse()`. That reaches every rule, not just the two above. The same review judged neither change harmful:
+
+- A thin, band-sweep, or held leg whose second miss a sweep turns into a retry now leaves the request unspent until a final miss. If that leg then ends without one (a sibling holds every candidate, or the context ends), the network retry can run one more round, capped by `EmptyResultMaxAttempts` (default 2, so one extra round). Each extra round can sweep every routed upstream and wait up to W (the larger of 3 block times and 2 s, at most 60 s). `keep` is unchanged for these rules: its spent branch needs `Unannounced` and `AnswersAtOnce`, which only band and future `eth_getBlockByNumber` meet. Read from the code, not run.
+- A band or thin sweep whose first miss is final (every upstream tried, the holder wait timed out) now spends the request and skips the network retry rounds. A review test (`eth_getBlockReceipts`, band block) went from 3 calls in 12.8 s to 1 call in 4.3 s. For a thin block whose final answer is a missing-data error, the client now gets that error without the extra round, which might have found the block (read, not run).
