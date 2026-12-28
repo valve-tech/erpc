@@ -3589,7 +3589,7 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						r, err, emptyAnswer = nil, common.NewErrEndpointMissingData(fmt.Errorf("upstream answered null for existing block %d", refusal.Block), u), false
 					}
 					switch {
-					case refusal.Rule == common.HeadBand && evm.AnswersAtOnce(effectiveReq):
+					case (refusal.Rule == common.HeadBand || refusal.Rule == common.HeadFuture) && evm.AnswersAtOnce(effectiveReq):
 						// An eth_getBlockByNumber above Latest asks the
 						// upstreams whose evidence reaches the block, else,
 						// on the leg's first miss, one upstream no leg asked:
@@ -3599,7 +3599,13 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						// asks again (spec §6.4 band). Swept, a block no
 						// vendor served yet cost every upstream a call, and
 						// the ones that hold such a read until the block
-						// exists held it seconds.
+						// exists held it seconds. A future block's snapshot
+						// can trail a counter that already reaches it, so a
+						// holder in flight in another leg is checked here
+						// too (entry 220). When its slot is reserved, the
+						// pick fails and the leg returns its null unspent:
+						// keep ends a race only on a spent answer, so the
+						// race waits for the holder.
 						next := n.bandHolders(loopCtx, effectiveReq, attempted, refusal.Block)
 						if next == nil && verdict == common.MissRetry {
 							asked, open := maps.Clone(attempted), false
@@ -3620,8 +3626,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						} else {
 							// The truthful null, whatever form the miss
 							// took: a node's null, its missing-data error,
-							// or a held read cut at its bound.
-							refusal.Refuse()
+							// or a held read cut at its bound. It is spent
+							// by the MissFinal case below.
 							if nr, ok := evm.NullAnswer(effectiveReq, refusal.Block); ok && !emptyAnswer {
 								nr.SetUpstream(u)
 								r, err, emptyAnswer = nr, nil, true
@@ -3665,6 +3671,11 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 						loopSpan.End()
 						continue
 					case common.MissFinal:
+						// The leg's answer after its miss is the request's.
+						// Spent here, not in Miss, so a holder the verdict
+						// above turned into a retry can still take the
+						// request (entry 220).
+						refusal.Refuse()
 						if !emptyAnswer {
 							common.SetTraceSpanError(loopSpan, err)
 							loopSpan.End()
@@ -3714,8 +3725,8 @@ func (n *Network) Forward(ctx context.Context, req *common.NormalizedRequest) (*
 					if acceptEmpty && emptyish && method == "eth_getLogs" {
 						if toBlock, maybe := n.logsGate(loopCtx, effectiveReq, u); maybe {
 							effectiveReq.ClearLastValidResponseIf(r)
-							if refusal.AboveFirm() {
-								refusal.Miss(leg)
+							if refusal.AboveFirm() && refusal.Miss(leg) == common.MissFinal {
+								refusal.Refuse()
 							}
 							if r, err = n.logsProbe(loopCtx, effectiveReq, u, toBlock, send); err != nil {
 								common.SetTraceSpanError(loopSpan, err)

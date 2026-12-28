@@ -985,6 +985,164 @@ func TestForward_BandBlock_CutLeavesRetry(t *testing.T) {
 	assert.Equal(t, int64(1), calls["cb2"].Load(), "the holding vendor asked: the cut path ran")
 }
 
+// A hedge leg's second null for a future block must not end the request
+// while the upstream that reports the block is still answering (entry 220).
+// The head snapshot's ceiling is below the block, so the rule is HeadFuture,
+// and the holder's counter reaches it, so routing sends the first attempt
+// to the holder. The hedge's legs get nulls at once from the nodes that
+// lack the block; the holder answers after about 80 ms.
+func TestForward_FutureBlock_NullLegWaitsForHolderInFlight(t *testing.T) {
+	util.ResetGock()
+	t.Cleanup(util.ResetGock)
+	util.SetupMocksForEvmStatePoller()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var below, holder atomic.Int64
+	mockGetBlockByNumberAt("0x65", "null", &below, "nb1", "nb2", "nb3")
+	gockWhole("http://hold.localhost", func(req *gock.Request) {
+		req.Post("").
+			Persist().
+			Filter(func(r *http.Request) bool {
+				if r.URL.Host != "hold.localhost" {
+					return false
+				}
+				body := util.SafeReadBody(r)
+				if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
+					return false
+				}
+				holder.Add(1)
+				return true
+			}).
+			Reply(200).
+			Delay(80 * time.Millisecond).
+			JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + futureBlockSentinel + `}`))
+	})
+
+	network, ups := setupServedTipNetwork(t, ctx, []servedTipFixture{
+		{id: "hold", chainID: 123, latestBlock: 101},
+		{id: "nb1", chainID: 123, latestBlock: 100},
+		{id: "nb2", chainID: 123, latestBlock: 100},
+		{id: "nb3", chainID: 123, latestBlock: 100},
+	})
+	// Routing puts the holder first, and its answer, about 80 ms, lands
+	// inside its bound (twice its median, at least 200 ms). The nodes
+	// rank last and are not held to a bound: their nulls are at once.
+	for range 200 {
+		network.metricsTracker.RecordUpstreamDuration(ups[0], headFamilyMethod, 50*time.Millisecond, true, "none", common.DataFinalityStateUnknown, "n/a")
+		for _, u := range ups[1:] {
+			network.metricsTracker.RecordUpstreamDuration(u, headFamilyMethod, time.Second, true, "none", common.DataFinalityStateUnknown, "n/a")
+		}
+	}
+	ex, err := NewNetworkExecutor(&common.FailsafeConfig{
+		MatchMethod: "*",
+		Hedge:       &common.HedgePolicyConfig{Delay: common.NewStaticDuration(10 * time.Millisecond), MaxCount: 1},
+	}, network.logger, nil, nil)
+	require.NoError(t, err)
+	network.failsafeExecutors = []*networkExecutor{ex}
+	sampleBlockTime(t, network)
+
+	// The snapshot: Latest 100, a ceiling of 94 (seven below the block), a
+	// fresh report. The holder's live counter, 101, is what routing reads.
+	now := time.Now()
+	req := blockReq("0x65", "")
+	req.TakeEvmHead(&common.EvmHead{Latest: 100, Ceiling: 94, Reach: 94, OldestReportAt: now, ReachAt: now})
+	resp, err := network.Forward(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, common.HeadFuture, req.HeadRefusal().Rule, "the premise: the snapshot's ceiling puts the block in the future")
+	jrr, err := resp.JsonRpcResponse(ctx)
+	require.NoError(t, err)
+	assert.Contains(t, jrr.GetResultString(), "0x270f", "the holder answers the block; the nodes' nulls must not end the race")
+	assert.Equal(t, int64(1), holder.Load(), "the holder is asked once, by the first attempt")
+}
+
+// A leg's second miss for a block above Latest must not spend the request
+// while a holder in flight in another leg has not answered (entry 220). The
+// leg's first miss goes to an upstream with unknown head, which may hold any
+// block, so both misses come from upstreams that answer null at once. Each
+// rule runs from its own snapshot: a band block is one above a ceiling of
+// 100 (within the near-future margin), a future block seven above one of 94.
+func TestForward_BlockAboveLatest_SecondNullWaitsForHolderInFlight(t *testing.T) {
+	cases := []struct {
+		name string
+		head common.EvmHead
+		rule common.HeadRule
+	}{
+		{"band", common.EvmHead{Latest: 100, Ceiling: 100, Reach: 100}, common.HeadBand},
+		{"future", common.EvmHead{Latest: 100, Ceiling: 94, Reach: 94}, common.HeadFuture},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			util.ResetGock()
+			t.Cleanup(util.ResetGock)
+			util.SetupMocksForEvmStatePoller()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			var below, holder atomic.Int64
+			mockGetBlockByNumberAt("0x65", "null", &below, "nb1", "nb2", "unk1", "unk2")
+			gockWhole("http://hold.localhost", func(req *gock.Request) {
+				req.Post("").
+					Persist().
+					Filter(func(r *http.Request) bool {
+						if r.URL.Host != "hold.localhost" {
+							return false
+						}
+						body := util.SafeReadBody(r)
+						if !strings.Contains(body, "eth_getBlockByNumber") || !strings.Contains(body, `"0x65"`) {
+							return false
+						}
+						holder.Add(1)
+						return true
+					}).
+					Reply(200).
+					Delay(80 * time.Millisecond).
+					JSON([]byte(`{"jsonrpc":"2.0","id":1,"result":` + futureBlockSentinel + `}`))
+			})
+
+			network, ups := setupServedTipNetwork(t, ctx, []servedTipFixture{
+				{id: "hold", chainID: 123, latestBlock: 101},
+				{id: "nb1", chainID: 123, latestBlock: 100},
+				{id: "nb2", chainID: 123, latestBlock: 100},
+				{id: "unk1", chainID: 123, latestBlock: 0},
+				{id: "unk2", chainID: 123, latestBlock: 0},
+			})
+			ex, err := NewNetworkExecutor(&common.FailsafeConfig{
+				MatchMethod: "*",
+				Hedge:       &common.HedgePolicyConfig{Delay: common.NewStaticDuration(10 * time.Millisecond), MaxCount: 1},
+			}, network.logger, nil, nil)
+			require.NoError(t, err)
+			network.failsafeExecutors = []*networkExecutor{ex}
+			sampleBlockTime(t, network)
+			// The holder ranks first, its answer inside its bound; the rest
+			// rank last, unbounded at once.
+			for range 200 {
+				network.metricsTracker.RecordUpstreamDuration(ups[0], headFamilyMethod, 50*time.Millisecond, true, "none", common.DataFinalityStateUnknown, "n/a")
+				for _, u := range ups[1:] {
+					network.metricsTracker.RecordUpstreamDuration(u, headFamilyMethod, time.Second, true, "none", common.DataFinalityStateUnknown, "n/a")
+				}
+			}
+
+			now := time.Now()
+			head := tc.head
+			head.OldestReportAt, head.ReachAt = now, now
+			req := blockReq("0x65", "")
+			req.TakeEvmHead(&head)
+			resp, err := network.Forward(ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.Equal(t, tc.rule, req.HeadRefusal().Rule, "the premise: the snapshot's rule")
+			jrr, err := resp.JsonRpcResponse(ctx)
+			require.NoError(t, err)
+			assert.Contains(t, jrr.GetResultString(), "0x270f", "the holder answers; two nulls from other upstreams must not end the race")
+			assert.Equal(t, int64(1), holder.Load(), "the holder is asked once")
+		})
+	}
+}
+
 // A future block dispatched (shortCircuitFutureBlocks off) takes one
 // retryable miss too (spec §6.4): the first null is never final, and the
 // answer after it goes to the client as the upstream gave it. A block in

@@ -218,14 +218,15 @@ func (r *HeadRefusal) Unannounced() bool {
 // Miss records an empty or missing answer leg got for a block above Firm:
 // each leg's first is its retryable miss, so a miss in one leg never stops
 // another (spec §6.4: every leg gets the one retry); the leg's next is
-// final.
+// final. It does not spend the request: the caller that takes the final
+// answer calls Refuse, after any holder it still means to ask has had its
+// turn (entry 220).
 func (r *HeadRefusal) Miss(leg *RefusalLeg) MissVerdict {
 	r.missed.Store(true)
 	if !leg.missed {
 		leg.missed = true
 		return MissRetry
 	}
-	r.answered.Store(true)
 	return MissFinal
 }
 
