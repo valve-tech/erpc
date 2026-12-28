@@ -170,7 +170,10 @@ func repointableDNSName(t *testing.T) *repointableName {
 	t.Helper()
 	dnsBuilder := resolver.Get("dns")
 	require.NotNil(t, dnsBuilder)
-	name := &repointableName{host: "reader.repointable.test"}
+	// localhost: Go never sends it to a proxy, whatever NO_PROXY says. With
+	// HTTPS_PROXY set (a CI runner behind a proxy), any other name goes to
+	// the proxy, not to this resolver.
+	name := &repointableName{host: "localhost"}
 	resolver.Register(&repointableBuilder{dns: dnsBuilder, name: name})
 	t.Cleanup(func() { resolver.Register(dnsBuilder) })
 	return name
