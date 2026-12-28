@@ -268,11 +268,20 @@ func TestRedisConnector_WatchAndPublishCounter(t *testing.T) {
 
 	pub := CounterInt64State{Value: 6, UpdatedAt: 200, UpdatedBy: "pub"}
 	require.NoError(t, c.PublishCounterInt64(ctx, key, pub))
-	select {
-	case st := <-updates:
-		assert.Equal(t, pub, st)
-	case <-time.After(5 * time.Second):
-		t.Fatal("published value not delivered")
+	// The manager's poll can deliver the stored value again before the
+	// publish arrives (Subscribe's fetch and pollAllKeys both send it);
+	// a repeat of it is no new value, and the counter ignores it.
+	for delivered := false; !delivered; {
+		select {
+		case st := <-updates:
+			if st == stored {
+				continue
+			}
+			assert.Equal(t, pub, st)
+			delivered = true
+		case <-time.After(5 * time.Second):
+			t.Fatal("published value not delivered")
+		}
 	}
 
 	t.Run("unparsable and zero-timestamp messages are ignored", func(t *testing.T) {
